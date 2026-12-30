@@ -89,8 +89,9 @@ def run_scenario(
     if fresh:
         db_mod.reset_db("meridian.db")
     db = db_mod.get_db()
-    with db.transaction():
-        db.save_loan_state(scenario["loan_id"], "new", {}, scenario=scenario["name"])
+    if db.load_loan_state(scenario["loan_id"]) is None:
+        with db.transaction():
+            db.save_loan_state(scenario["loan_id"], "new", {}, scenario=scenario["name"])
 
     mode = resolve_mode(mode)
     if auto_approve and not quiet:

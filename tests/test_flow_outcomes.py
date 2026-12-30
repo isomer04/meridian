@@ -8,12 +8,13 @@ the borrower?
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import date, timedelta
 from typing import Any
 
 import pytest
 
 from meridian.core import db as db_mod
-from meridian.core.errors import MeridianError
+from meridian.core.errors import ApprovalRequired, MeridianError
 from meridian.flow import OriginationFlow
 from meridian.judgment import StubJudgment
 from meridian.models import Decision
@@ -150,3 +151,59 @@ def test_a_business_loss_suspends_with_a_reason(db):
 
     assert db.load_loan_state(loan)["status"] == "income_analysis_failed"
     assert "no debt-to-income ratio" in flow.state.errors[-1]
+
+
+# -- a pause and a resume must not repeat what was already done -----------
+
+
+def pause_and_approve_denial(db, loan: str) -> None:
+    with pytest.raises(ApprovalRequired):
+        run(loan, auto_approve=False)
+    approve(db, loan, "G1")
+
+
+def test_a_denial_resumed_after_approval_unwinds_each_step_once(db):
+    loan = seed(3, "RESUME-ONCE")
+    pause_and_approve_denial(db, loan)
+
+    state = run(loan, auto_approve=False).state
+
+    assert [(r["step"], r["outcome"]) for r in state.saga_report] == [
+        ("lock_rate", "ok"),
+        ("order_appraisal", "ok"),
+        ("submit_to_aus", "skipped"),
+        ("pull_credit", "none_possible"),
+    ]
+    assert state.saga_report[1]["detail"]["refunded"] == 0, "the appraiser had already been out"
+    assert db.vendor_call_count("pricing", "release", loan) == 1
+    assert db.vendor_call_count("amc", "cancel", loan) == 1
+
+
+def test_rerunning_a_denied_loan_sends_no_second_notice_and_undoes_nothing_twice(db):
+    loan = seed(3, "RERUN-DENIED")
+    run(loan)
+    run(loan)
+    run(loan)
+
+    assert len(notices(db, loan)) == 1
+    assert db.vendor_call_count("pricing", "release", loan) == 1
+    assert db.vendor_call_count("amc", "cancel", loan) == 1
+
+
+def test_the_notice_clock_starts_when_the_application_was_complete(db):
+    """OV-AA-01 counts from the completed application. Days spent waiting for the G1
+    approval come out of the 30, they are not added to it."""
+    loan = seed(3, "CLOCK")
+    pause_and_approve_denial(db, loan)
+    applied_on = date.today() - timedelta(days=12)
+    saved = db.load_loan_state(loan)
+    db.save_loan_state(
+        loan, saved["status"], saved["state"] | {"application_complete_on": applied_on.isoformat()}
+    )
+
+    state = run(loan, auto_approve=False).state
+
+    [notice] = notices(db, loan)
+    assert notice["issued_on"] == date.today().isoformat()
+    assert notice["due_on"] == (applied_on + timedelta(days=30)).isoformat()
+    assert state.le_due_on == state.le_deadline(applied_on)

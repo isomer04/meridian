@@ -264,6 +264,10 @@ class OriginationFlow(Flow[LoanState]):
 
         st = self.state
         st.loan_id = self.loan_id
+        # The one fact a rerun must not recompute: the ECOA and Loan Estimate clocks start
+        # on the day the application was complete, not on the day the run resumed.
+        previous = self.db.load_loan_state(self.loan_id) or {}
+        st.application_complete_on = previous.get("state", {}).get("application_complete_on")
         st.mode = self.mode
         st.auto_approve = self.auto_approve
         st.scenario_id = scenario.get("scenario_id")
@@ -358,10 +362,11 @@ class OriginationFlow(Flow[LoanState]):
             # No persist here. The router sends this to `request_missing_items`, which owns
             # the terminal "incomplete" write — two writers for one status is how a status
             # ends up depending on which one ran last.
+            st.application_complete_on = None
             return "incomplete"
 
-        st.application_complete_on = date.today().isoformat()
-        st.le_due_on = st.le_deadline()
+        st.application_complete_on = st.application_complete_on or date.today().isoformat()
+        st.le_due_on = st.le_deadline(date.fromisoformat(st.application_complete_on))
 
         # Read from the fixture, not hardcoded. Hardcoding `True` made the Reg Z fee gate
         # unfalsifiable from a scenario file: there was no way to author a loan where the
@@ -808,21 +813,31 @@ class OriginationFlow(Flow[LoanState]):
             reason=f"decision={st.decision.value if st.decision else 'undecided'}"
         )
 
-        issued = date.today()
-        due = issued + timedelta(days=ADVERSE_ACTION_DAYS)
+        # OV-AA-01: 30 days from the completed application, not from the notice itself.
+        completed_on = date.fromisoformat(st.application_complete_on or date.today().isoformat())
+        due = completed_on + timedelta(days=ADVERSE_ACTION_DAYS)
+        reasons = json.dumps(st.adverse_action_reasons)
         with self.db.transaction():
-            self.db.execute(
-                """INSERT INTO notices (loan_id, kind, reasons_json, issued_on, due_on, citation)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (
-                    self.loan_id,
-                    "adverse_action",
-                    json.dumps(st.adverse_action_reasons),
-                    issued.isoformat(),
-                    due.isoformat(),
-                    "ECOA/Reg B; overlays:OV-AA-01",
-                ),
+            # Rerunning a denied loan must not send the borrower the same notice again.
+            already_sent = self.db.one(
+                """SELECT id FROM notices
+                    WHERE loan_id = ? AND kind = 'adverse_action' AND reasons_json = ?""",
+                (self.loan_id, reasons),
             )
+            if already_sent is None:
+                self.db.execute(
+                    """INSERT INTO notices
+                       (loan_id, kind, reasons_json, issued_on, due_on, citation)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (
+                        self.loan_id,
+                        "adverse_action",
+                        reasons,
+                        date.today().isoformat(),
+                        due.isoformat(),
+                        "ECOA/Reg B; overlays:OV-AA-01",
+                    ),
+                )
         emit(
             "flow.step",
             actor="adverse_action_notice",

@@ -91,7 +91,7 @@ class Saga:
             with self.db.transaction():
                 self._log(step_name, "execute", "replayed", key, {"idempotent": True})
             value = cached.get("value")
-            self.completed.append(StepRecord(step_name, value, key))
+            self._remember(StepRecord(step_name, value, key))
             return value
         if state == IN_DOUBT:
             # A previous attempt reserved this key and never came back to fill it in. The
@@ -141,9 +141,34 @@ class Saga:
         with self.db.transaction():
             idem_record(self.db, key, self.loan_id, step_name, epoch, {"value": result})
             self._log(step_name, "execute", "ok", key, {"result": _summarize(result)})
-        self.completed.append(StepRecord(step_name, result, key))
+        self._remember(StepRecord(step_name, result, key))
         emit("saga.execute", actor=step_name, loan_id=self.loan_id, outcome="ok")
         return result
+
+    def _remember(self, record: StepRecord) -> None:
+        """Hold each completed step once, however often it is replayed.
+
+        A resumed run calls `restore()` and then replays every step. Appending both times
+        left two records per step, so a denial released the lock twice and cancelled the
+        appraisal twice — the second time from the stale record, which claimed a refund.
+        The newest record wins because it is the object the flow holds and updates.
+        """
+        if record.key in self._undone_keys():
+            return
+        for i, known in enumerate(self.completed):
+            if known.key == record.key:
+                self.completed[i] = record
+                return
+        self.completed.append(record)
+
+    def _undone_keys(self) -> set[str]:
+        """Keys already compensated. Final: doing the step again needs a new epoch."""
+        rows = self.db.query(
+            """SELECT DISTINCT idempotency_key FROM saga_log
+                WHERE loan_id = ? AND phase = 'compensate' AND outcome = 'ok'""",
+            (self.loan_id,),
+        )
+        return {r["idempotency_key"] for r in rows if r["idempotency_key"]}
 
     # -- unwind ----------------------------------------------------------
 
@@ -247,24 +272,21 @@ class Saga:
         rebuilt state.
         """
         history = self.db.saga_history(self.loan_id)
+        # Only a *successful* compensation undoes a step. `none_possible` (the hard
+        # inquiry) and `skipped` are statements that nothing was undone, so those steps
+        # stay completed. A replay logged after the compensation does not redo anything.
+        undone = self._undone_keys()
         latest: dict[str, dict[str, Any]] = {}
         for h in history:
-            if h["phase"] not in ("execute", "compensate"):
+            if h["phase"] != "execute" or h["outcome"] not in ("ok", "replayed"):
                 continue
-            if h["phase"] == "execute" and h["outcome"] not in ("ok", "replayed"):
-                continue
-            # Only a *successful* compensation undoes a step. `none_possible` (the hard
-            # inquiry) and `skipped` are statements that nothing was undone, so those
-            # steps stay completed.
-            if h["phase"] == "compensate" and h["outcome"] != "ok":
+            if h["key"] in undone:
                 continue
             # `saga_history` is ordered by id, so the last write per key wins.
             latest[h["key"] or f"__nokey__{h['step']}__{h['id']}"] = h
 
         out: list[StepRecord] = []
         for h in latest.values():
-            if h["phase"] != "execute":
-                continue
             cached = idem_lookup(self.db, h["key"]) if h["key"] else None
             value = cached.get("value") if cached else h["detail"].get("result")
             out.append(StepRecord(h["step"], value, h["key"] or "", h["ts"]))
