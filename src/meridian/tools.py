@@ -29,7 +29,7 @@ from contextvars import ContextVar
 from typing import Any, Callable
 
 from .calc import calc_dti, calc_ltv, calc_piti, calc_self_employed_income, calc_w2_income
-from .core.errors import PolicyViolation, VendorError
+from .core.errors import PolicyViolation, VendorError, VendorErrorText
 from .core.events import emit
 from .core.policy import PolicyContext
 from .rag import critique_retrieval, research_loop, search_guidelines, verify_citation
@@ -147,7 +147,11 @@ def gateway(name: str) -> Callable:
                 # bureau, or raise it as a condition.
                 LEDGER.record(name, actor, ok=False, note=str(exc))
                 emit("vendor.error", actor=f"{actor}→{name}", error=str(exc))
-                return f"VENDOR ERROR: {exc}. You may retry, use an alternative source, or record this as a condition."
+                return VendorErrorText(
+                    f"VENDOR ERROR: {exc}. You may retry, use an alternative source, or "
+                    "record this as a condition.",
+                    exc,
+                )
             LEDGER.record(name, actor, ok=True)
             return result
 

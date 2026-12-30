@@ -25,12 +25,20 @@ import json
 import time
 from contextlib import nullcontext
 from datetime import date, timedelta
-from typing import Any
+from typing import Any, NoReturn
 
 from crewai.flow.flow import Flow, listen, or_, router, start
 
 from .core.db import get_db
-from .core.errors import ApprovalRequired, MeridianError, PolicyViolation, ProcessKilled
+from .core.errors import (
+    ApprovalRequired,
+    FileSuspended,
+    InDoubt,
+    PolicyViolation,
+    ProcessKilled,
+    VendorError,
+    VendorErrorText,
+)
 from .core.events import emit
 from .core.policy import PolicyContext
 from .core.saga import Saga, SagaStep
@@ -121,6 +129,7 @@ class OriginationFlow(Flow[LoanState]):
                 compensate=None,
                 compensatable=True,
                 compensation_note="read-only submission — nothing to compensate",
+                retry_safe=True,
             )
         )
         self.saga.register(
@@ -145,6 +154,27 @@ class OriginationFlow(Flow[LoanState]):
         from .tools import t_order_appraisal
 
         return t_order_appraisal(loan_id, policy=self.policy, property_address=kw.get("property_address", ""))
+
+    def _run_step(self, name: str, failed_status: str, **kwargs: Any) -> dict[str, Any]:
+        """Run a saga step whose answer the decision depends on, or stop the file."""
+        try:
+            return self.saga.run(name, **kwargs)
+        except (VendorError, InDoubt) as exc:
+            self._suspend(
+                failed_status, f"{name} did not complete, so this file cannot be decided: {exc}"
+            )
+
+    def _suspend(self, status: str, message: str) -> NoReturn:
+        """Put the reason on the loan record, then stop.
+
+        Persist first so the failure survives. Continuing would finish the file on a
+        made-up value, which is how a bureau outage became "credit score 0, denied".
+        """
+        self.state.errors.append(message)
+        self.state.decision = Decision.SUSPENDED
+        self.state.decision_rationale = message
+        self._persist(status)
+        raise FileSuspended(message)
 
     # -- persistence -----------------------------------------------------
 
@@ -383,11 +413,7 @@ class OriginationFlow(Flow[LoanState]):
         t0 = time.perf_counter()
 
         # -- credit: saga step, idempotent, ungated (§(e)(2)(i)(B) exception)
-        credit = self.saga.run("pull_credit", borrower=st.borrower)
-        if isinstance(credit, str):  # VendorError came back as text
-            st.errors.append(credit)
-            credit = {"qualifying_score": 0, "liabilities": []}
-        st.credit = credit
+        st.credit = self._run_step("pull_credit", "credit_failed", borrower=st.borrower)
         self._checkpoint("pull_credit")
 
         # -- income: conditional tools + the handoff
@@ -402,16 +428,18 @@ class OriginationFlow(Flow[LoanState]):
         # flow stops before anything downstream computes a ratio against `None`.
         qualifying_income = st.income_analysis.get("monthly_qualifying_income")
         if qualifying_income is None:
-            message = (
+            self._suspend(
+                "income_analysis_failed",
                 "income analysis returned no monthly_qualifying_income — every ratio "
-                "downstream would be computed against a missing number"
+                "downstream would be computed against a missing number",
             )
-            st.errors.append(message)
-            st.decision = Decision.SUSPENDED
-            # Persist first so the failure is on the record, then stop. Continuing would
-            # hand `None` to `calc_dti` and finish the file as though it had been verified.
-            self._persist("income_analysis_failed")
-            raise MeridianError(message)
+        if not qualifying_income > 0:  # also catches NaN, which compares false both ways
+            # A business loss is a real case, and `calc_dti` rightly refuses to divide by it.
+            self._suspend(
+                "income_analysis_failed",
+                f"qualifying income is {qualifying_income:,.2f} a month, so no "
+                "debt-to-income ratio can be computed",
+            )
 
         emit(
             "agent.done",
@@ -432,7 +460,10 @@ class OriginationFlow(Flow[LoanState]):
             else "employment_verification_step"
         )
         employment = t_verify_employment(self.loan_id, employer=st.borrower.get("employer", ""))
-        st.employment = employment if isinstance(employment, dict) else {"error": employment}
+        if isinstance(employment, VendorErrorText):
+            st.errors.append(f"employment is not verified: {employment.error}")
+            employment = {"error": str(employment.error)}
+        st.employment = employment
 
         with self._timed("credit_liability_agent", "order the tri-merge, interpret it"):
             set_actor(
@@ -469,10 +500,7 @@ class OriginationFlow(Flow[LoanState]):
             "ltv": st.ltv.get("ltv"),
             "representative_score": st.credit.get("qualifying_score"),
         }
-        findings = self.saga.run("submit_to_aus", casefile=casefile)
-        if isinstance(findings, str):
-            st.errors.append(findings)
-            findings = {"recommendation": "Out of Scope", "eligibility": "Ineligible"}
+        findings = self._run_step("submit_to_aus", "aus_failed", casefile=casefile)
         st.aus_findings = findings
         st.value_acceptance_offered = bool(aus.value_acceptance_offer(findings))
         self._checkpoint("submit_to_aus")
@@ -548,13 +576,18 @@ class OriginationFlow(Flow[LoanState]):
                 st.errors.append("G3 rejected the appraisal order; value acceptance was exercised")
                 self._persist("value_accepted")
                 return "collateral_complete"
-        order = self.saga.run("order_appraisal", property_address=st.property.get("address", ""))
-        if isinstance(order, str):
-            st.errors.append(order)
-            self._persist("appraisal_failed")
-            return "collateral_complete"
+        order = self._run_step(
+            "order_appraisal",
+            "appraisal_failed",
+            property_address=st.property.get("address", ""),
+        )
 
         report = t_receive_appraisal(self.loan_id, order)
+        if isinstance(report, VendorErrorText):
+            # The order stands. A later run replays it from the ledger and asks again.
+            self._suspend(
+                "appraisal_pending", f"the appraisal is ordered but not back: {report.error}"
+            )
         # The appraiser has been out, so the $600 is now unrecoverable. Recorded on the
         # order the saga holds, so compensation reports the truth rather than a refund.
         order["inspection_complete"] = True
@@ -581,11 +614,15 @@ class OriginationFlow(Flow[LoanState]):
     @listen(or_(skip_appraisal, order_and_receive_appraisal))
     def lock_and_underwrite(self, _: str) -> str:
         st = self.state
-        lock = self.saga.run("lock_rate", loan_amount=float(st.loan["loan_amount"]), days=45)
-        if isinstance(lock, str):
-            st.errors.append(lock)
-            lock = {}
-        st.lock = lock
+        try:
+            st.lock = self.saga.run(
+                "lock_rate", loan_amount=float(st.loan["loan_amount"]), days=45
+            )
+        except (VendorError, InDoubt) as exc:
+            # A missing lock is a pricing problem. It does not change whether the borrower
+            # qualifies, so the file goes on and the gap is recorded.
+            st.errors.append(f"rate lock is not confirmed: {exc}")
+            st.lock = {}
 
         # -- deterministic RAG. Questions are derived from typed state, so retrieval is
         #    driven by what the file actually is, not by whatever the agent felt like

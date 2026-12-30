@@ -1,0 +1,152 @@
+"""What a loan file ends up as when something goes wrong on the way.
+
+Every test drives the real Flow with rule-based judgment and seeded vendors. The question
+is always the same: does a failure stay a failure, or does it turn into a decision about
+the borrower?
+"""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from typing import Any
+
+import pytest
+
+from meridian.core import db as db_mod
+from meridian.core.errors import MeridianError
+from meridian.flow import OriginationFlow
+from meridian.judgment import StubJudgment
+from meridian.models import Decision
+from meridian.vendors import fixtures
+
+
+@pytest.fixture()
+def db(tmp_path):
+    database = db_mod.Database(tmp_path / "flow.db")
+    db_mod.set_db(database)
+    yield database
+    database.close()
+    db_mod.set_db(None)
+    fixtures.clear()
+
+
+def seed(number: int, loan_id: str, patch: dict[str, Any] | None = None) -> str:
+    """Register a copy of a shipped scenario with dotted-path changes applied."""
+    scenario = deepcopy(fixtures.by_number(number))
+    scenario["loan_id"] = loan_id
+    for dotted, value in (patch or {}).items():
+        target = scenario
+        *parents, last = dotted.split(".")
+        for key in parents:
+            target = target[key]
+        target[last] = value
+    fixtures.register(scenario)
+    return loan_id
+
+
+def run(loan_id: str, judgment: Any = None, *, auto_approve: bool = True) -> OriginationFlow:
+    flow = OriginationFlow(loan_id, judgment or StubJudgment(), auto_approve=auto_approve)
+    flow.kickoff()
+    return flow
+
+
+def run_until_suspended(loan_id: str) -> OriginationFlow:
+    flow = OriginationFlow(loan_id, StubJudgment(), auto_approve=True)
+    with pytest.raises(MeridianError):
+        flow.kickoff()
+    return flow
+
+
+def approve(db, loan_id: str, gate: str, decision: str = "approved") -> None:
+    pending = db.approval(loan_id, gate)
+    db.record_approval(loan_id, gate, pending["artifact_digest"], decision, "Avery Underwriter")
+
+
+def notices(db, loan_id: str) -> list:
+    return db.query("SELECT * FROM notices WHERE loan_id = ?", (loan_id,))
+
+
+# -- a vendor outage is not a fact about the borrower ---------------------
+
+
+def test_credit_bureau_outage_does_not_deny_the_borrower(db):
+    loan = seed(1, "OUT-CREDIT", {"vendor_fixtures.credit": {"_fail": "bureau timeout"}})
+
+    flow = run_until_suspended(loan)
+
+    assert flow.state.decision == Decision.SUSPENDED
+    assert notices(db, loan) == []
+    assert db.load_loan_state(loan)["status"] == "credit_failed"
+    assert "bureau timeout" in flow.state.errors[-1]
+    assert [(r["step"], r["outcome"]) for r in db.saga_history(loan)] == [("pull_credit", "error")]
+
+
+def test_a_failed_credit_pull_is_in_doubt_and_never_silently_repeated(db):
+    """The bureau may have placed the inquiry before it timed out. Nobody here can know."""
+    loan = seed(1, "OUT-DOUBT", {"vendor_fixtures.credit": {"_fail": "bureau timeout"}})
+    run_until_suspended(loan)
+    seed(1, loan)  # the bureau is back
+
+    flow = run_until_suspended(loan)
+
+    assert "IN DOUBT" in flow.state.errors[-1]
+    assert db.vendor_call_count("credit_bureau", "tri_merge", loan) == 0
+
+
+def test_aus_outage_suspends_and_the_next_run_submits_again(db):
+    loan = seed(1, "OUT-DU", {"vendor_fixtures.aus": {"_fail": "DU outage"}})
+    flow = run_until_suspended(loan)
+    assert flow.state.decision == Decision.SUSPENDED
+
+    seed(1, loan)  # DU is back, and a submission is read-only, so retrying is safe
+    assert run(loan).state.decision == Decision.APPROVED
+    assert db.vendor_call_count("credit_bureau", "tri_merge", loan) == 1
+
+
+def test_a_failed_appraisal_order_does_not_approve_the_loan(db):
+    loan = seed(
+        1,
+        "OUT-AMC",
+        {"property.in_disaster_area": True, "vendor_fixtures.amc": {"_fail": "AMC is down"}},
+    )
+
+    flow = run_until_suspended(loan)
+
+    assert flow.state.decision == Decision.SUSPENDED
+    assert db.load_loan_state(loan)["status"] == "appraisal_failed"
+
+
+def test_a_late_appraisal_report_waits_and_does_not_order_a_second_one(db):
+    loan = seed(
+        1, "OUT-REPORT", {"property.in_disaster_area": True, "vendor_fixtures.amc": {"order_id": "A1"}}
+    )
+    run_until_suspended(loan)
+    assert db.load_loan_state(loan)["status"] == "appraisal_pending"
+
+    seed(1, loan, {"property.in_disaster_area": True})  # the report arrives
+    assert run(loan).state.decision == Decision.APPROVED
+    assert db.vendor_call_count("amc", "order", loan) == 1
+
+
+def test_a_failed_rate_lock_is_recorded_and_not_released_on_denial(db):
+    loan = seed(3, "OUT-LOCK", {"vendor_fixtures.pricing": {"_fail": "lock desk is down"}})
+
+    state = run(loan).state
+
+    assert state.decision == Decision.DENIED
+    assert state.lock == {}
+    assert any("rate lock is not confirmed" in e for e in state.errors)
+    assert [r["step"] for r in state.saga_report] == [
+        "order_appraisal",
+        "submit_to_aus",
+        "pull_credit",
+    ]
+
+
+def test_a_business_loss_suspends_with_a_reason(db):
+    loan = seed(2, "OUT-LOSS", {"borrower.schedule_c_net": [10_000, -40_000]})
+
+    flow = run_until_suspended(loan)
+
+    assert db.load_loan_state(loan)["status"] == "income_analysis_failed"
+    assert "no debt-to-income ratio" in flow.state.errors[-1]

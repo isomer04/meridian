@@ -36,7 +36,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 from meridian.core import db as db_mod  # noqa: E402
 from meridian.core.quiet import quiet_crewai  # noqa: E402
-from meridian.core.errors import ApprovalRequired, ProcessKilled  # noqa: E402
+from meridian.core.errors import ApprovalRequired, FileSuspended, ProcessKilled  # noqa: E402
 from meridian.core.events import BUS, Event  # noqa: E402
 from meridian.core.replay import api_key_present, resolve_mode  # noqa: E402
 from meridian.models import Decision  # noqa: E402
@@ -124,6 +124,9 @@ def run_scenario(
     except ApprovalRequired as exc:
         print(f"\n{YELLOW}APPROVAL PAUSE: {exc}{RESET}")
         print(f"{DIM}  record a named decision, then re-run to resume from the ledger{RESET}\n")
+    except FileSuspended as exc:
+        print(f"\n{RED}FILE SUSPENDED: {exc}{RESET}")
+        print(f"{DIM}  no decision was made; the reason is on the loan record{RESET}\n")
     finally:
         if unsubscribe is not None:
             unsubscribe()
@@ -150,7 +153,8 @@ def _print_unpriced_note() -> None:
 def print_report(st, scenario: dict) -> None:
     print(f"\n{BOLD}{'═' * 78}{RESET}")
     d = st.decision.value.upper() if st.decision else "NONE"
-    tint = RED if st.decision == Decision.DENIED else GREEN
+    approved = st.decision in (Decision.APPROVED, Decision.APPROVED_WITH_CONDITIONS)
+    tint = GREEN if approved else RED if st.decision == Decision.DENIED else YELLOW
     print(f"{BOLD}  DECISION: {tint}{d}{RESET}")
     print(f"{BOLD}{'═' * 78}{RESET}")
     print(f"\n{st.decision_rationale}\n")

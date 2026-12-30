@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .db import Database, get_db
-from .errors import CompensationError, InDoubt, PolicyViolation
+from .errors import CompensationError, InDoubt, PolicyViolation, VendorError, VendorErrorText
 from .events import emit
 from .idempotency import COMPLETE, IN_DOUBT, lookup as idem_lookup
 from .idempotency import (
@@ -42,6 +42,9 @@ class SagaStep:
     compensate: Callable[..., Any] | None = None
     compensation_note: str = ""
     compensatable: bool = True
+    # True only for a read-only call. A failed attempt then leaves nothing behind, so its
+    # key is released and the next run may simply try again.
+    retry_safe: bool = False
 
 
 @dataclass
@@ -112,6 +115,9 @@ class Saga:
             idem_reserve(self.db, key, self.loan_id, step_name, epoch)
         try:
             result = step.execute(loan_id=self.loan_id, **kwargs)
+            if isinstance(result, VendorErrorText):
+                # The gateway hands agents a vendor failure as text. Here it is a failure.
+                raise result.error
         except PolicyViolation as exc:
             # A control, not a vendor failure. The gate refused *before* the vendor was
             # reached, so the reservation is released — the side effect provably did not
@@ -123,7 +129,10 @@ class Saga:
         except Exception as exc:
             # Deliberately *not* released. Anything that got as far as the vendor and then
             # failed is in doubt, and the reservation is the only record that it was tried.
+            # The exception is a read-only step, where a second attempt costs nothing.
             with self.db.transaction():
+                if step.retry_safe and isinstance(exc, VendorError):
+                    idem_release(self.db, key)
                 self._log(step_name, "execute", "error", key, {"error": str(exc)})
             raise
 
