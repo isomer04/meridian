@@ -323,6 +323,32 @@ def test_crew_judgment_runs_the_whole_flow(db):
     assert {"decide_collateral", "underwrite_file", "qc_review"} <= set(judgment._llm._calls)
 
 
+def test_model_usage_reaches_the_loan_record(db):
+    """The calls were metered and then never read, so live runs reported $0."""
+    from meridian.crews import CrewJudgment
+    from meridian.flow import OriginationFlow
+
+    class MeteredScript(ScriptedLLM):
+        def call(self, messages, **kwargs):  # type: ignore[override]
+            METER.add("role name", "task", "gpt-4o-mini", 0.5, 1_000_000, 500_000, replayed=False)
+            return super().call(messages, **kwargs)
+
+    scenario = by_number(1)
+    judgment = CrewJudgment(mode="live")
+    judgment._llm = MeteredScript(SCRIPT)
+    judgment.bind = lambda scenario_name: None
+
+    flow = OriginationFlow(loan_id=scenario["loan_id"], judgment=judgment, mode="live")
+    flow.kickoff()
+
+    runs = {r.agent: r for r in flow.state.agent_runs}
+    assert set(runs) == set(CrewJudgment.PRODUCTION_AGENTS)
+    # One call at $0.15 per million in and $0.60 per million out.
+    assert runs["collateral_agent"].usd == 0.45
+    assert runs["collateral_agent"].prompt_tokens == 1_000_000
+    assert flow.state.total_usd() == pytest.approx(sum(r["usd"] for r in METER.rows))
+
+
 def test_crew_and_stub_agree_on_the_scenario_1_decision(db):
     """If the two judgments disagree, the judgment changed. If both are wrong, the
     orchestration is. That is the diagnostic this seam buys."""

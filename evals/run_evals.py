@@ -664,6 +664,10 @@ def write_report(result: dict) -> str:
         a("> Cost reads $0 because no model was called — either the stub judgment ran, or the "
           "crews ran off cassettes. The metering is real; run `--judgment crew --mode live` "
           "for real figures.")
+    if result["unpriced_models"]:
+        a("")
+        a(f"> No price is on file for {', '.join(result['unpriced_models'])}, so its calls count as "
+          "$0 above. They were not free. Add the price to `core/config.PRICING`.")
     a("")
 
     a("## Retrieval")
@@ -793,7 +797,14 @@ def main() -> None:
 
     from meridian.rag.store import get_store
 
+    unpriced: list[str] = []
+    if judgment_kind == "crew":
+        from meridian.crews.llm import METER
+
+        unpriced = sorted(METER.unpriced_models)
+
     result = {
+        "unpriced_models": unpriced,
         "judgment": judgment_kind,
         "mode": mode,
         "roster": args.roster if judgment_kind == "crew" else "stub",

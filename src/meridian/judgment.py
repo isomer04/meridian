@@ -828,15 +828,28 @@ def timed(st: LoanState, agent: str, task: str = ""):
 
     class _T:
         def __enter__(self_inner):
+            # Imported here because only the crew path is timed; the stub needs no LLM code.
+            from .crews.llm import METER
+
+            self_inner.meter = METER
+            self_inner.usage0 = len(METER.rows)
             self_inner.t0 = time.perf_counter()
             self_inner.tools0 = len(LEDGER.calls)
             return self_inner
 
         def __exit__(self_inner, *exc):
+            # The meter files calls under the agent's display role, so the calls made during
+            # this step are taken by position. They were never read before, and every report
+            # showed 0 tokens and $0 for live runs.
+            calls = self_inner.meter.rows[self_inner.usage0 :]
             run = AgentRun(
                 agent=agent,
                 task=task,
                 seconds=round(time.perf_counter() - self_inner.t0, 4),
+                prompt_tokens=sum(c["prompt_tokens"] for c in calls),
+                completion_tokens=sum(c["completion_tokens"] for c in calls),
+                usd=round(sum(c["usd"] for c in calls), 6),
+                replayed=bool(calls) and all(c["replayed"] for c in calls),
                 tools_called=[c["tool"] for c in LEDGER.calls[self_inner.tools0 :]],
             )
             st.agent_runs.append(run)
