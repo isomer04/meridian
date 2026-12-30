@@ -7,8 +7,8 @@ and reasonable fee for obtaining a credit report.
 
 So:
 
-    @requires_state(intent_to_proceed=True)   # order_appraisal — $600, gated
-    # pull_credit                             — NOT gated; §(e)(2)(i)(B) exception
+    @requires_state(intent_to_proceed=True, le_delivered=True)  # order_appraisal, $600
+    # pull_credit                     — NOT gated; §(e)(2)(i)(B) exception
 
 The point to make out loud: this is not a guideline in a system prompt that an agent
 could be talked around. The $600 order is mechanically impossible until the

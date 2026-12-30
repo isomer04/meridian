@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from meridian.core import db as db_mod
-from meridian.core.errors import ApprovalRequired, MeridianError
+from meridian.core.errors import ApprovalRequired, MeridianError, PolicyViolation
 from meridian.flow import OriginationFlow
 from meridian.judgment import StubJudgment
 from meridian.models import Decision
@@ -369,3 +369,17 @@ def test_ltv_uses_the_estimated_value_when_there_is_no_price(db, patch):
     assert state.decision == Decision.APPROVED
     assert state.ltv["ltv"] == 80.0
     assert "estimated value" in state.ltv["value_basis_reason"]
+
+
+# -- the Reg Z fee gate ----------------------------------------------------
+
+
+@pytest.mark.parametrize("missing", ["le_delivered", "intent_to_proceed"])
+def test_no_appraisal_fee_before_the_estimate_is_delivered_and_accepted(db, missing):
+    """§1026.19(e)(2)(i)(A) asks for both. Only the intent used to be checked."""
+    loan = seed(3, f"NO-{missing}", {missing: False})
+
+    with pytest.raises(PolicyViolation, match=missing):
+        run(loan)
+
+    assert db.vendor_call_count("amc", "order", loan) == 0

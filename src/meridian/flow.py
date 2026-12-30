@@ -385,7 +385,8 @@ class OriginationFlow(Flow[LoanState]):
             actor="disclose_le",
             loan_id=self.loan_id,
             le_due_on=st.le_due_on,
-            intent_to_proceed=True,
+            le_delivered=st.le_delivered,
+            intent_to_proceed=st.intent_to_proceed,
         )
         self._persist("disclosed")
         return "disclosed"

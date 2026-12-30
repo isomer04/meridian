@@ -3,7 +3,7 @@
 This is the expensive, gated, partially-compensatable step, and it carries the single
 best line in the demo for the least work.
 
-Gating: **`@requires_state(intent_to_proceed=True)`**. Under TRID / Reg Z
+Gating: **`@requires_state(intent_to_proceed=True, le_delivered=True)`**. Under TRID / Reg Z
 §1026.19(e)(2)(i)(A) a creditor may not impose any fee before the consumer has
 received the Loan Estimate and indicated intent to proceed. So the $600 order is not
 discouraged by a prompt — it is *mechanically impossible* until the compliance
@@ -27,7 +27,7 @@ from .fixtures import fixture_for
 APPRAISAL_FEE = 600
 
 
-@requires_state(intent_to_proceed=True)
+@requires_state(intent_to_proceed=True, le_delivered=True)
 def order_appraisal(
     loan_id: str, policy: PolicyContext, property_address: str = "", **_: Any
 ) -> dict[str, Any]:
