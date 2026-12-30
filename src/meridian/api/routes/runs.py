@@ -6,13 +6,12 @@ import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import asdict
 import json
-import os
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 
-from meridian.api.dependencies import get_run_coordinator
+from meridian.api.dependencies import get_run_coordinator, require_auto_approve_allowed
 from meridian.api.models import ErrorEnvelope, ErrorResponse, EventEnvelope, RunResponse, StartRunRequest, StartRunResponse
 from meridian.application.models import RunRequest
 from meridian.application.run_coordinator import (
@@ -23,9 +22,6 @@ from meridian.application.run_coordinator import (
 )
 
 router = APIRouter(tags=["runs"])
-DEMO_MODE_ENV = "MERIDIAN_DEMO_MODE"
-ENABLED_VALUES = frozenset({"1", "true", "yes"})
-AUTHORIZED_LOCAL_HOSTS = frozenset({"127.0.0.1", "::1", "testclient"})
 HEARTBEAT_SECONDS = 1
 SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
@@ -84,17 +80,7 @@ def start_run(
     http_request: Request,
     coordinator: RunCoordinator = Depends(get_run_coordinator),
 ) -> StartRunResponse:
-    demo_mode_enabled = os.environ.get(DEMO_MODE_ENV, "").lower() in ENABLED_VALUES
-    client_host = http_request.client.host if http_request.client else None
-    auto_approve_authorized = (
-        demo_mode_enabled and client_host in AUTHORIZED_LOCAL_HOSTS
-    )
-    if request.auto_approve and not auto_approve_authorized:
-        raise _error(
-            status.HTTP_403_FORBIDDEN,
-            "auto_approve_forbidden",
-            "auto-approval requires demonstration mode and an authorized local caller",
-        )
+    require_auto_approve_allowed(request.auto_approve, http_request)
     try:
         run = coordinator.start(RunRequest(**request.model_dump()))
     except ActiveRunError as exc:

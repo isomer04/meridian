@@ -46,6 +46,12 @@ def test_confirmed_pdf_intake_runs_and_exports_package(tmp_path, monkeypatch):
         }
         confirmed = client.post(f"/api/v1/intakes/{intake_id}/confirm", json={"expected_revision": upload.json()["revision"], "reviewer": "Case Reviewer", "case": case})
         assert confirmed.status_code == 200
+        # The human gates cannot be bypassed here any more than through POST /runs.
+        monkeypatch.delenv("MERIDIAN_DEMO_MODE", raising=False)
+        bypass = client.post(f"/api/v1/intakes/{intake_id}/runs", json={"auto_approve": True})
+        assert bypass.status_code == 403
+        assert bypass.json()["detail"]["code"] == "auto_approve_forbidden"
+        monkeypatch.setenv("MERIDIAN_DEMO_MODE", "1")
         started = client.post(f"/api/v1/intakes/{intake_id}/runs", json={"auto_approve": True})
         assert started.status_code == 202
         run_id = started.json()["run_id"]

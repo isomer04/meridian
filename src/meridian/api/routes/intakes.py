@@ -8,10 +8,10 @@ from pathlib import Path
 from typing import Any
 
 import anyio
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
 from fastapi.responses import Response
 
-from meridian.api.dependencies import get_run_coordinator
+from meridian.api.dependencies import get_run_coordinator, require_auto_approve_allowed
 from meridian.api.models import ErrorEnvelope, IntakeConfirmationBody, IntakeRunRequest, StartRunResponse
 from meridian.application.document_intake import (
     MAX_FILE_BYTES, MAX_PACKAGE_BYTES, IntakeConflictError, IntakeError, confirm_draft,
@@ -27,6 +27,7 @@ _UPLOAD_CHUNK_BYTES = 1024 * 1024
 _INTAKE_WORKERS = anyio.CapacityLimiter(2)
 _INTAKE_ERRORS = {422: {"model": ErrorEnvelope, "description": "Invalid document intake"}}
 _NOT_FOUND = {404: {"model": ErrorEnvelope, "description": "Intake or run not found"}}
+_FORBIDDEN = {403: {"model": ErrorEnvelope, "description": "Auto-approval is not allowed"}}
 _CONFLICT = {409: {"model": ErrorEnvelope, "description": "Intake or run state conflict"}}
 
 
@@ -113,13 +114,16 @@ def _scenario_for_draft(draft: dict[str, Any]) -> dict[str, Any]:
 
 @router.post(
     "/intakes/{intake_id}/runs", response_model=StartRunResponse,
-    status_code=status.HTTP_202_ACCEPTED, responses=_NOT_FOUND | _CONFLICT | _INTAKE_ERRORS,
+    status_code=status.HTTP_202_ACCEPTED,
+    responses=_FORBIDDEN | _NOT_FOUND | _CONFLICT | _INTAKE_ERRORS,
 )
 def start_intake_run(
     intake_id: str,
     body: IntakeRunRequest,
+    http_request: Request,
     coordinator: RunCoordinator = Depends(get_run_coordinator),
 ) -> StartRunResponse:
+    require_auto_approve_allowed(body.auto_approve, http_request)
     try:
         draft = get_draft(intake_id)
         scenario = _scenario_for_draft(draft)

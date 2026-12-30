@@ -260,6 +260,13 @@ def test_approval_queue_and_decision_round_trip(client, api_db):
     assert stale.status_code == 409
     assert stale.json()["code"] == "stale_approval"
 
+    reserved_name = test_client.post(
+        "/api/v1/approvals/MER-9001/G2/decision",
+        json={"artifact_digest": digest, "decision": "approved", "approver": "auto-approve"},
+    )
+    assert reserved_name.status_code == 422
+    assert "reserved" in reserved_name.json()["message"]
+
     decided = test_client.post(
         "/api/v1/approvals/MER-9001/G2/decision",
         json={"artifact_digest": digest, "decision": "approved", "approver": "Avery Reviewer"},

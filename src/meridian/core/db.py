@@ -24,6 +24,9 @@ from .errors import MeridianError
 
 DEFAULT_DB_PATH = Path(os.environ.get("MERIDIAN_DB", "meridian.db"))
 
+# The approver written when a demo or eval run bypasses a human gate.
+AUTO_APPROVER = "AUTO-APPROVE"
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS loan_state (
     loan_id        TEXT PRIMARY KEY,
@@ -447,8 +450,8 @@ class Database:
     def approval_wait_seconds(self, loan_id: str) -> float:
         rows = self.query(
             """SELECT requested_at, decided_at FROM approvals
-                WHERE loan_id = ? AND decided_at IS NOT NULL AND approver != 'AUTO-APPROVE'""",
-            (loan_id,),
+                WHERE loan_id = ? AND decided_at IS NOT NULL AND approver != ?""",
+            (loan_id, AUTO_APPROVER),
         )
         return round(
             sum(float(r["decided_at"]) - float(r["requested_at"]) for r in rows), 3

@@ -29,7 +29,7 @@ from typing import Any, NoReturn
 
 from crewai.flow.flow import Flow, listen, or_, router, start
 
-from .core.db import get_db
+from .core.db import AUTO_APPROVER, get_db
 from .core.errors import (
     ApprovalRequired,
     FileSuspended,
@@ -214,7 +214,7 @@ class OriginationFlow(Flow[LoanState]):
             row = self.db.request_approval(self.loan_id, gate, artifact)
             if self.auto_approve and row.get("status") == "pending":
                 self.db.record_approval(
-                    self.loan_id, gate, str(row["artifact_digest"]), "approved", "AUTO-APPROVE"
+                    self.loan_id, gate, str(row["artifact_digest"]), "approved", AUTO_APPROVER
                 )
                 row = self.db.approval(self.loan_id, gate) or row
 
@@ -233,7 +233,7 @@ class OriginationFlow(Flow[LoanState]):
             loan_id=self.loan_id,
             gate=gate,
             decision=row.get("status"),
-            auto_approved=row.get("approver") == "AUTO-APPROVE",
+            auto_approved=row.get("approver") == AUTO_APPROVER,
         )
         return str(row.get("status"))
 
