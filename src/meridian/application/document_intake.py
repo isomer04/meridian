@@ -14,7 +14,7 @@ import re
 import shutil
 import stat
 from threading import RLock
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 from xml.sax.saxutils import escape
 
@@ -32,6 +32,9 @@ MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_PACKAGE_BYTES = 40 * 1024 * 1024
 MAX_PAGES = 100
 MIN_NATIVE_TEXT = 24
+# A US Letter page at the 2x OCR scale is about 2 million pixels. A PDF may declare any page
+# size it likes, so the render is capped or one page could ask for gigabytes of memory.
+MAX_OCR_PIXELS = 25_000_000
 DOCUMENT_KEY_ENV = "MERIDIAN_DOCUMENT_KEY"
 _NONCE_BYTES = 12
 
@@ -44,16 +47,34 @@ class IntakeConflictError(IntakeError):
     pass
 
 
+# Fields the Flow reads are typed here even when they are optional. Anything left to
+# `extra="allow"` reaches it unchecked, where the text "false" counts as true.
 class _BorrowerCase(BaseModel):
     model_config = ConfigDict(extra="allow", allow_inf_nan=False)
     name: str = Field(min_length=1)
+    ssn_on_file: bool = False
     base_annual: float = Field(default=0, ge=0)
+    employment_type: Literal["w2", "self_employed", "mixed"] | None = None
+    schedule_c_net: list[float] | None = None
+    k1_ordinary: list[float] | None = None
+    bonus_history: list[float] | None = None
+    overtime_history: list[float] | None = None
+    reserves_months: float | None = Field(default=None, ge=0)
+    years_at_employer: float | None = Field(default=None, ge=0)
+    years_self_employed: float | None = Field(default=None, ge=0)
+    employment_gap_months: float | None = Field(default=None, ge=0)
 
 
 class _PropertyCase(BaseModel):
     model_config = ConfigDict(extra="allow", allow_inf_nan=False)
     address: str = Field(min_length=1)
     estimated_value: float = Field(gt=0)
+    # An unknown occupancy would fall back to the primary-residence limits, the loosest.
+    occupancy: Literal["primary_residence", "second_home", "investment"] = "primary_residence"
+    rural: bool = False
+    unique: bool = False
+    in_disaster_area: bool = False
+    project_warrantable: bool | None = None
 
 
 class _LoanCase(BaseModel):
@@ -62,6 +83,12 @@ class _LoanCase(BaseModel):
     purchase_price: float = Field(default=0, ge=0)
     note_rate: float = Field(default=6.5, gt=0, le=100)
     term_years: int = Field(default=30, gt=0, le=50)
+    purpose: Literal["purchase", "refinance"] = "purchase"
+    annual_property_tax: float = Field(default=0, ge=0)
+    annual_hazard_insurance: float = Field(default=0, ge=0)
+    monthly_hoa: float = Field(default=0, ge=0)
+    monthly_mi: float = Field(default=0, ge=0)
+    subordinate_liens: float = Field(default=0, ge=0)
 
 
 class _ConfirmedCase(BaseModel):
@@ -69,6 +96,9 @@ class _ConfirmedCase(BaseModel):
     borrower: _BorrowerCase
     property: _PropertyCase
     loan: _LoanCase
+    # The Reg Z fee gate reads these two.
+    le_delivered: bool = False
+    intent_to_proceed: bool = False
 
     @model_validator(mode="after")
     def loan_does_not_exceed_value(self) -> "_ConfirmedCase":
@@ -184,16 +214,23 @@ class PageText:
     method: str
 
 
+# The value after a label, past any dotted leader ("Loan Amount ....... $400,000"). It has
+# to start with a digit: a lone "," or "..." used to match and then fail as a number.
+_AMOUNT = r"\s*[:\-$. ]+(\d[\d,]*(?:\.\d{1,2})?)"
+_SSN = re.compile(
+    r"\b\d{3}([- ])\d{2}\1\d{4}\b|(?:(?<=ssn)|(?<=security number))\W*\d{9}\b", re.IGNORECASE
+)
+
 FIELD_RULES: dict[str, tuple[str, ...]] = {
     "borrower.name": (r"(?:borrower\s+name|name)\s*[:\-]\s*([^\n]+)",),
     "borrower.ssn_on_file": (r"(?:ssn|social\s+security\s+number)\s*[:\-]\s*(\d{3}[- ]?\d{2}[- ]?\d{4})\b",),
     "borrower.employer": (r"employer\s*[:\-]\s*([^\n]+)",),
-    "borrower.base_annual": (r"(?:base\s+annual|annual\s+income|annual\s+salary)\s*[:\-$ ]+([\d,]+(?:\.\d{1,2})?)",),
+    "borrower.base_annual": (rf"(?:base\s+annual|annual\s+income|annual\s+salary){_AMOUNT}",),
     "property.address": (r"property\s+address\s*[:\-]\s*([^\n]+)",),
-    "property.estimated_value": (r"estimated\s+value\s*[:\-$ ]+([\d,]+(?:\.\d{1,2})?)",),
-    "loan.purchase_price": (r"purchase\s+price\s*[:\-$ ]+([\d,]+(?:\.\d{1,2})?)",),
-    "loan.loan_amount": (r"loan\s+amount\s*[:\-$ ]+([\d,]+(?:\.\d{1,2})?)",),
-    "loan.note_rate": (r"(?:note\s+rate|interest\s+rate)\s*[:\- ]+([\d.]+)\s*%?",),
+    "property.estimated_value": (rf"estimated\s+value{_AMOUNT}",),
+    "loan.purchase_price": (rf"purchase\s+price{_AMOUNT}",),
+    "loan.loan_amount": (rf"loan\s+amount{_AMOUNT}",),
+    "loan.note_rate": (r"(?:note\s+rate|interest\s+rate)\s*[:\-. ]+(\d+(?:\.\d+)?)\s*%?",),
     "loan.term_years": (r"(?:loan\s+term|term)\s*[:\- ]+(\d+)\s*(?:years?|yrs?)",),
 }
 MONEY_FIELDS = {
@@ -213,8 +250,12 @@ def _extract_pages(content: bytes) -> tuple[list[PageText], list[str]]:
     pages: list[PageText] = []
     warnings: list[str] = []
     can_ocr = ocr_available()
-    for index, page in enumerate(document):
-        native = page.get_text("text").strip()
+    for index in range(document.page_count):
+        try:
+            page = document[index]
+            native = page.get_text("text").strip()
+        except Exception as exc:
+            raise IntakeError(f"Page {index + 1} of the PDF is damaged and cannot be read.") from exc
         if len(native) >= MIN_NATIVE_TEXT:
             pages.append(PageText(index + 1, native, "native"))
             continue
@@ -222,9 +263,10 @@ def _extract_pages(content: bytes) -> tuple[list[PageText], list[str]]:
             pages.append(PageText(index + 1, native, "ocr_unavailable"))
             warnings.append(f"Page {index + 1} has no usable text layer and local OCR is unavailable.")
             continue
-        pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
-        image = Image.open(BytesIO(pixmap.tobytes("png")))
         try:
+            scale = min(2.0, (MAX_OCR_PIXELS / max(1.0, page.rect.width * page.rect.height)) ** 0.5)
+            pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+            image = Image.open(BytesIO(pixmap.tobytes("png")))
             text = pytesseract.image_to_string(image, timeout=30).strip()
             pages.append(PageText(index + 1, text, "ocr"))
             if not text:
@@ -240,6 +282,11 @@ def _extract_pages(content: bytes) -> tuple[list[PageText], list[str]]:
     return pages, warnings
 
 
+def _redact(text: str) -> str:
+    """Remove an SSN that shares a line with another field."""
+    return _SSN.sub(" [REDACTED]", text)
+
+
 def _proposals(documents: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     proposed: dict[str, dict[str, Any]] = {}
     for document in documents:
@@ -251,7 +298,7 @@ def _proposals(documents: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
                     match = re.search(pattern, page["text"], re.IGNORECASE)
                     if not match:
                         continue
-                    raw = match.group(1).strip()
+                    raw = _redact(match.group(1)).strip()
                     value: str | float = raw
                     if field == "borrower.ssn_on_file":
                         value = True
@@ -266,7 +313,7 @@ def _proposals(documents: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
                         "document_id": document["document_id"],
                         "filename": document["filename"],
                         "page": page["page"],
-                        "source_text": "SSN: [REDACTED]" if field == "borrower.ssn_on_file" else match.group(0)[:240],
+                        "source_text": "SSN: [REDACTED]" if field == "borrower.ssn_on_file" else _redact(match.group(0))[:240],
                         "method": f"labeled_fields_v1:{page['method']}",
                     }
                     break
@@ -391,7 +438,7 @@ def confirm_draft(intake_id: str, case: dict[str, Any], reviewer: str, expected_
     if not reviewer:
         raise IntakeError("A named reviewer is required.")
     try:
-        validated = _ConfirmedCase.model_validate(case).model_dump()
+        validated = _ConfirmedCase.model_validate(case).model_dump(exclude_none=True)
     except ValidationError as exc:
         message = exc.errors(include_url=False)[0]["msg"]
         location = ".".join(str(part) for part in exc.errors(include_url=False)[0]["loc"])
