@@ -491,6 +491,12 @@ def decision_package_pdf(result: dict[str, Any], source_digests: list[str] | Non
     def paragraph(value: Any, style=body) -> Paragraph:
         return Paragraph(escape(str(value if value not in (None, "") else "Not recorded")), style)
 
+    def when(epoch_seconds: Any) -> str:
+        if not epoch_seconds:
+            return ""
+        moment = datetime.fromtimestamp(float(epoch_seconds), timezone.utc)
+        return moment.strftime("%Y-%m-%d %H:%M UTC")
+
     def table(headers: list[str], rows: list[list[Any]], widths: list[int]) -> Table:
         rendered_rows = [[paragraph(value) for value in row] for row in rows]
         rendered_headers = [paragraph(value, label) for value in headers]
@@ -534,7 +540,7 @@ def decision_package_pdf(result: dict[str, Any], source_digests: list[str] | Non
     if approvals:
         story.append(table(
             ["Gate", "Status", "Approver", "Recorded"],
-            [[item.get("gate", ""), item.get("status", ""), item.get("approver", ""), item.get("decided_at") or item.get("requested_at", "")] for item in approvals],
+            [[item.get("gate", ""), item.get("status", ""), item.get("approver", ""), when(item.get("decided_at") or item.get("requested_at"))] for item in approvals],
             [80, 110, 180, 158],
         ))
     else:
@@ -545,7 +551,7 @@ def decision_package_pdf(result: dict[str, Any], source_digests: list[str] | Non
     if ledger:
         story.append(table(
             ["#", "Step", "Phase", "Outcome", "Recorded"],
-            [[item.get("id", ""), item.get("step", ""), item.get("phase", ""), item.get("outcome", ""), datetime.fromtimestamp(float(item["timestamp"]), timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if item.get("timestamp") else ""] for item in ledger],
+            [[item.get("id", ""), item.get("step", ""), item.get("phase", ""), item.get("outcome", ""), when(item.get("timestamp"))] for item in ledger],
             [32, 190, 78, 70, 158],
         ))
     else:

@@ -181,12 +181,21 @@ def download_decision_package(
             run = coordinator.snapshot(run_id)
         except KeyError as exc:
             raise _error(status.HTTP_404_NOT_FOUND, "Run was not found.") from exc
-        if run.terminal_persistence_error is not None:
-            raise _error(
-                status.HTTP_409_CONFLICT,
-                "The completed run could not be persisted; its decision package is unavailable.",
-            )
-        raise _error(status.HTTP_409_CONFLICT, "A decision package is available only after a completed run.")
+        with run.condition:
+            if run.terminal_persistence_error is not None:
+                raise _error(
+                    status.HTTP_409_CONFLICT,
+                    "The completed run could not be persisted; its decision package is unavailable.",
+                )
+            # A demo scenario has no uploaded documents and no stored record. An uploaded
+            # case (`on_terminal` set) must wait for its record, which holds the digests.
+            if run.status != "completed" or run.result is None or run.on_terminal is not None:
+                raise _error(
+                    status.HTTP_409_CONFLICT,
+                    "A decision package is available only after a completed run.",
+                )
+            result = run.result.model_dump(mode="json") | {"terminal_at": run.terminal_at}
+        return _package_response(result, [])
     package_data = record["result"] | {"terminal_at": record["terminal_at"]}
     source_document_digests = record["source_document_digests"]
     if source_document_digests is None:
@@ -198,6 +207,10 @@ def download_decision_package(
                 "The completed run's source document provenance is unavailable.",
             ) from exc
         source_document_digests = [document["sha256"] for document in legacy_draft["documents"]]
-    content = decision_package_pdf(package_data, source_document_digests)
-    filename = f"{record['result']['loan_id']}-decision-package.pdf"
+    return _package_response(package_data, source_document_digests)
+
+
+def _package_response(package_data: dict[str, Any], source_digests: list[str]) -> Response:
+    content = decision_package_pdf(package_data, source_digests)
+    filename = f"{package_data['loan_id']}-decision-package.pdf"
     return Response(content, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{Path(filename).name}"'})

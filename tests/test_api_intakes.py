@@ -4,6 +4,7 @@ import sqlite3
 import threading
 import time
 
+import fitz
 from fastapi.testclient import TestClient
 from reportlab.pdfgen import canvas
 
@@ -154,3 +155,49 @@ def test_upload_parsing_runs_off_the_event_loop(tmp_path, monkeypatch):
 
     assert response.status_code == 201
     assert parsing_threads and parsing_threads[0] != request_thread
+
+
+def _package_text(content: bytes) -> str:
+    return " ".join("".join(page.get_text() for page in fitz.open(stream=content)).split())
+
+
+def test_decision_package_of_a_demo_run_names_who_approved_it(tmp_path):
+    """The page offers this download for every completed run. A demo run got a 409, and an
+    approved case got a PDF saying that no approval had been needed."""
+    database = db_mod.Database(tmp_path / "package.db")
+    db_mod.set_db(database)
+    app = create_app()
+    coordinator = RunCoordinator()
+    app.dependency_overrides[get_run_coordinator] = lambda: coordinator
+
+    def run_scenario() -> str:
+        run_id = client.post("/api/v1/runs", json={"scenario_id": 3}).json()["run_id"]
+        deadline = time.monotonic() + 30
+        while coordinator.active_run_id is not None:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        return run_id
+
+    try:
+        with TestClient(app) as client:
+            paused = run_scenario()
+            assert client.get(f"/api/v1/runs/{paused}/decision-package.pdf").status_code == 409
+            [gate] = client.get("/api/v1/approvals").json()["approvals"]
+            client.post(
+                f"/api/v1/approvals/{gate['loan_id']}/{gate['gate']}/decision",
+                json={
+                    "artifact_digest": gate["artifact_digest"],
+                    "decision": "approved",
+                    "approver": "Avery Underwriter",
+                },
+            )
+            package = client.get(f"/api/v1/runs/{run_scenario()}/decision-package.pdf")
+
+        assert package.status_code == 200
+        text = _package_text(package.content)
+        assert "G1 approved Avery Underwriter 20" in text
+        assert "No human approval decision was required" not in text
+    finally:
+        database.close()
+        db_mod.set_db(None)
+        BUS.clear()

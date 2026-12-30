@@ -162,6 +162,7 @@ class LoanRunResult(BaseModel):
     ledger: list[LedgerEntryView] = Field(default_factory=list)
     compensation: list[CompensationView] = Field(default_factory=list)
     notices: list[NoticeView] = Field(default_factory=list)
+    approvals: list["ApprovalItem"] = Field(default_factory=list)
     cycle_time: CycleTimeView | None = None
     agent_runs: list[AgentRunView] = Field(default_factory=list)
     tri_merge_calls: int = 0
@@ -177,6 +178,9 @@ class ApprovalItem(BaseModel):
     artifact: dict[str, Any]
     requested_at: float
     decided_at: float | None = None
+
+
+LoanRunResult.model_rebuild()
 
 
 class ApprovalDecisionRequest(BaseModel):
