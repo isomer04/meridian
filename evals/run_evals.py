@@ -139,7 +139,16 @@ def run_case(
     wall = time.perf_counter() - t0
 
     if st is None:
-        return {"case_id": case["_case_id"], "error": error, "wall_seconds": round(wall, 3)}
+        # `expected` stays on the record: without it every metric skipped the crashed file,
+        # and nine right answers plus one crash was reported as 100% accuracy.
+        return {
+            "case_id": case["_case_id"],
+            "note": case.get("_note", ""),
+            "loan_id": case["loan_id"],
+            "error": error,
+            "wall_seconds": round(wall, 3),
+            "expected": case.get("expected", {}),
+        }
 
     retrieval_observed = not (judgment_kind == "crew" and roster == "demo")
     result = {
@@ -155,6 +164,12 @@ def run_case(
         "value_acceptance_exercised": bool(st.value_acceptance_exercised),
         "appraisal_ordered": "order_appraisal" in st.tool_calls,
         "overlay_conflicts": len(st.overlay_conflicts),
+        "compensation_order": [step["step"] for step in st.saga_report],
+        "adverse_action_notice": db.one(
+            "SELECT id FROM notices WHERE loan_id = ? AND kind = 'adverse_action'",
+            (case["loan_id"],),
+        )
+        is not None,
         "tool_calls": list(dict.fromkeys(st.tool_calls)),
         "citations": [
             {"cite": f"{c.corpus}:{c.section}", "verified": bool(c.verified), "note": c.qc_note}
@@ -219,6 +234,8 @@ def metric_citation_validity(runs: list[dict], semantic: bool = False) -> dict:
         "rate": round(ok / total, 4) if total else None,
         "hallucination_rate": round(1 - ok / total, 4) if total else None,
         "failures": bad,
+        # A crashed file cited nothing, so it is outside this rate. Say so.
+        "crashed_files": sum(1 for r in runs if r.get("error")),
         "ceiling": (
             "existence and lexical support followed by an LLM entailment judge that can only "
             "downgrade. This catches logical inversions, but the judge can still make a false "
@@ -258,6 +275,44 @@ def metric_handoff_correctness(runs: list[dict]) -> dict:
             for r in relevant
             if bool(r.get("delegated_to_specialist")) != bool(r["expected"]["delegated_to_specialist"])
         ],
+    }
+
+
+FILE_OUTCOMES = (
+    "income_type",
+    "value_acceptance_exercised",
+    "appraisal_ordered",
+    "overlay_conflicts",
+    "compensation_order",
+    "adverse_action_notice",
+)
+
+
+def metric_file_outcomes(runs: list[dict]) -> dict:
+    """The golden set also states what should have *happened* on a file: whether the $600 was
+    spent, what was unwound and in which order, whether the borrower was notified. A file can
+    reach the right decision and still get these wrong."""
+    checked = 0
+    misses = []
+    for r in runs:
+        for name in FILE_OUTCOMES:
+            if name not in r.get("expected", {}):
+                continue
+            checked += 1
+            if r.get(name) != r["expected"][name]:
+                misses.append(
+                    {
+                        "case": r["case_id"],
+                        "outcome": name,
+                        "expected": r["expected"][name],
+                        "got": r.get(name),
+                    }
+                )
+    return {
+        "checked": checked,
+        "correct": checked - len(misses),
+        "rate": round(1 - len(misses) / checked, 4) if checked else None,
+        "misses": misses,
     }
 
 
@@ -325,7 +380,9 @@ def metric_variance(
             decisions.append(r.get("decision") or f"ERROR:{r.get('error')}")
             seconds.append(r["wall_seconds"])
         counts = Counter(decisions)
-        top, n_top = counts.most_common(1)[0]
+        # Crashing the same way every time is not agreement on a decision.
+        answered = Counter(d for d in decisions if not d.startswith("ERROR:"))
+        top, n_top = answered.most_common(1)[0] if answered else ("no decision", 0)
         out.append(
             {
                 "case": case["_case_id"],
@@ -517,6 +574,9 @@ def write_report(result: dict) -> str:
       "something it does not say is the dangerous one, because it survives a spot check.")
     a("")
     a(f"**Ceiling on this number.** {cv['ceiling']}")
+    if cv["crashed_files"]:
+        a("")
+        a(f"**{cv['crashed_files']} file(s) crashed** and cited nothing, so they are not in this rate.")
     if cv["failures"]:
         a("")
         a("Failures:")
@@ -576,6 +636,16 @@ def write_report(result: dict) -> str:
           f"{len(c['distinct_decisions'])} | {c['seconds_median']} |")
     a("")
     a(f"**How to read this.** {var['interpretation']}")
+    a("")
+
+    a("## File outcomes")
+    a("")
+    fo = m["file_outcomes"]
+    a(f"**{fo['correct']}/{fo['checked']}** expected outcomes held, apart from the decision itself: "
+      "income type, value acceptance, appraisal order, overlay conflicts, unwind order and "
+      "adverse action notice.")
+    for x in fo["misses"]:
+        a(f"- ❌ `{x['case']}` — {x['outcome']}: expected `{x['expected']}`, got `{x['got']}`")
     a("")
 
     a("## Cost and latency per agent")
@@ -737,6 +807,7 @@ def main() -> None:
                 runs, semantic=judgment_kind == "crew"
             ),
             "handoff_correctness": metric_handoff_correctness(runs),
+            "file_outcomes": metric_file_outcomes(runs),
             "tool_calls": metric_tool_calls(runs),
             "variance": variance,
             "cost_latency": metric_cost_latency(runs),
@@ -762,10 +833,15 @@ def main() -> None:
     print(f"  tool precision      {_pct(m['tool_calls']['precision'])}"
           f"   recall {_pct(m['tool_calls']['recall'])}")
     print(f"  run-to-run          {_variance_headline(m['variance'])}")
+    print(f"  file outcomes       {m['file_outcomes']['correct']}/{m['file_outcomes']['checked']}")
     print()
     print(f"  → {REPORT}")
 
-    failed = m["decision_accuracy"]["misses"] or [r for r in runs if r.get("error")]
+    failed = (
+        m["decision_accuracy"]["misses"]
+        or m["file_outcomes"]["misses"]
+        or [r for r in runs if r.get("error")]
+    )
     sys.exit(1 if failed else 0)
 
 

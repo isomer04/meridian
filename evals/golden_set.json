@@ -135,6 +135,7 @@
         "decision": "incomplete",
         "income_type": "w2",
         "delegated_to_specialist": false,
+        "value_acceptance_exercised": false,
         "overlay_conflicts": 0,
         "tools_expected": [],
         "tools_forbidden": ["pull_tri_merge", "submit_to_du", "order_appraisal", "lock_rate"]

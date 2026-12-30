@@ -407,6 +407,9 @@ class OriginationFlow(Flow[LoanState]):
             + ", ".join(st.six_pieces.missing())
             + ". The 3-business-day Loan Estimate clock has not started."
         )
+        # `_finish` does this for every other ending. Without it the eval's rule that such a
+        # file must never reach the credit bureau was checked against an empty list.
+        st.tool_calls = LEDGER.names()
         self._persist("incomplete")
         return "incomplete"
 
