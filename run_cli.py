@@ -87,7 +87,9 @@ def run_scenario(
         raise SystemExit(f"no scenario {number} under data/scenarios/")
 
     if fresh:
-        db_mod.reset_db("meridian.db")
+        # The configured path. A fixed "meridian.db" here ignored MERIDIAN_DB: it wiped the
+        # default database and left the one in use alone.
+        db_mod.reset_db(db_mod.DEFAULT_DB_PATH)
     db = db_mod.get_db()
     if db.load_loan_state(scenario["loan_id"]) is None:
         with db.transaction():
@@ -261,7 +263,7 @@ def show_ledger(loan_id: str) -> None:
     notices = db.query("SELECT * FROM notices WHERE loan_id = ?", (loan_id,))
     for n in notices:
         print(f"  notice: {n['kind']} issued {n['issued_on']} due {n['due_on']}  [{n['citation']}]")
-    print(f"  credit bureau tri-merge calls: {db.vendor_call_count('credit_bureau', 'tri_merge')}\n")
+    print(f"  credit bureau tri-merge calls: {credit_bureau.inquiry_count(loan_id)}\n")
 
 
 def main() -> None:
@@ -284,7 +286,7 @@ def main() -> None:
     ap.add_argument("--policy-attack", action="store_true", help="inject an attempt to order the appraisal pre-disclosure")
     ap.add_argument("--kill-after", help="saga step after which to kill the process (scenario 5)")
     ap.add_argument("--ledger", help="print saga_log for a loan id and exit")
-    ap.add_argument("--fresh", action="store_true", help="drop meridian.db first")
+    ap.add_argument("--fresh", action="store_true", help="empty the database first (MERIDIAN_DB, default meridian.db)")
     ap.add_argument("--json", action="store_true", help="dump final state as JSON")
     ap.add_argument("--verbose-crewai", action="store_true", help="show CrewAI's own panels")
     args = ap.parse_args()
