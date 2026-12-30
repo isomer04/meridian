@@ -328,3 +328,26 @@ def test_a_model_may_still_decline_a_file_the_rules_would_pass(db):
 
     with pytest.raises(ApprovalRequired, match="G1"):
         run(loan, declined, auto_approve=False)
+
+
+def test_a_refused_exception_is_recorded_as_a_denial_throughout(db):
+    """The rationale used to keep saying APPROVED WITH CONDITIONS on a denied loan."""
+    loan = seed(2, "REFUSED")
+    with pytest.raises(ApprovalRequired, match="G2"):
+        run(loan, auto_approve=False)
+    approve(db, loan, "G2", "rejected")
+    with pytest.raises(ApprovalRequired, match="G1"):
+        run(loan, auto_approve=False)
+    approve(db, loan, "G1")
+
+    state = run(loan, auto_approve=False).state
+
+    assert state.decision == Decision.DENIED
+    assert state.decision_rationale.startswith("DENIED.")
+    assert state.conditions == []
+    assert not any(c["exception_granted"] for c in state.overlay_conflicts)
+    [reason] = state.adverse_action_reasons
+    assert reason.startswith("debt-to-income ratio of")
+    assert "43% maximum" in reason and "OV-DTI-02" in reason
+    [notice] = notices(db, loan)
+    assert "43% maximum" in notice["reasons_json"]

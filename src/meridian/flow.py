@@ -683,8 +683,7 @@ class OriginationFlow(Flow[LoanState]):
                 },
             )
             if gate_decision == "rejected":
-                st.decision = Decision.DENIED
-                st.adverse_action_reasons.append("Requested overlay exception was not approved.")
+                self._deny_without_exception()
 
         self._persist("underwritten")
         return "underwritten"
@@ -716,6 +715,23 @@ class OriginationFlow(Flow[LoanState]):
             )
             return uw | {"overlay_conflicts": [*uw["overlay_conflicts"], *exceptions]}
         return uw
+
+    def _deny_without_exception(self) -> None:
+        """A person refused the exception, so the overlay binds and the record must say so."""
+        st = self.state
+        refused = [c for c in st.overlay_conflicts if c.get("exception_granted")]
+        st.decision = Decision.DENIED
+        st.overlay_conflicts = [c | {"exception_granted": False} for c in st.overlay_conflicts]
+        # The borrower is owed the principal reason, and "no exception" is not one.
+        names = {"dti": "debt-to-income ratio", "ltv": "loan-to-value ratio"}
+        st.adverse_action_reasons = [
+            f"{names.get(c['dimension'], c['dimension'])} of {c['actual']} is outside the overlay "
+            f"limit ({c['overlay']}, {c['citation']}), and an exception was not approved"
+            for c in refused
+        ]
+        st.decision_rationale = "DENIED. " + "; ".join(st.adverse_action_reasons) + "."
+        # These were the terms of an approval that did not happen.
+        st.conditions = []
 
     def _record_override(self, kind: str, detail: str) -> None:
         """A judgment that the code did not follow stays visible on the loan record."""
