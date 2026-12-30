@@ -120,6 +120,13 @@ def test_k1_and_schedule_c_combine_per_year():
     assert r.components["used_annual"] == 60_000.0
 
 
+def test_a_shorter_k1_history_belongs_to_the_recent_years():
+    """Schedule C 80k then 80k, and a first K-1 of 30k last year: 80k, 110k → 95k."""
+    r = calc_self_employed_income(schedule_c_net=[80_000, 80_000], k1_ordinary=[30_000])
+    assert r.components["used_annual"] == 95_000.0
+    assert not any("declining" in n for n in r.notes)
+
+
 def test_one_year_of_returns_is_flagged():
     r = calc_self_employed_income(schedule_c_net=[100_000])
     assert any("less than 2 years" in n for n in r.notes)

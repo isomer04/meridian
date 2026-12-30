@@ -482,7 +482,8 @@ class OriginationFlow(Flow[LoanState]):
                 st.loan,
                 st.credit.get("liabilities", []),
             )
-            st.ltv = t_calc_ltv(st.loan)  # pre-appraisal, on the estimated value
+            # Before the appraisal: the contract price, or the estimate where there is none.
+            st.ltv = t_calc_ltv(st.loan, estimated_value=st.property.get("estimated_value"))
             interp = self.judgment.interpret_credit(st)
         st.credit["interpretation"] = interp
 

@@ -221,14 +221,34 @@ def t_calc_dti(
 
 
 @gateway("calc_ltv")
-def t_calc_ltv(loan: dict[str, Any], appraised_value: float | None = None) -> dict[str, Any]:
-    return calc_ltv(
+def t_calc_ltv(
+    loan: dict[str, Any],
+    appraised_value: float | None = None,
+    estimated_value: float | None = None,
+) -> dict[str, Any]:
+    """LTV on the contract price and the appraisal, or on the estimate before either exists.
+
+    A refinance has no price and an uploaded purchase may not state one. Both used to raise
+    here, after the credit pull had already happened.
+    """
+    purpose = loan.get("purpose", "purchase")
+    price = float(loan.get("purchase_price") or 0) or None
+    on_estimate = (
+        appraised_value is None
+        and bool(estimated_value)
+        and (price is None or purpose != "purchase")
+    )
+    value = estimated_value if on_estimate else appraised_value
+    result = calc_ltv(
         loan_amount=float(loan["loan_amount"]),
-        purchase_price=float(loan.get("purchase_price") or 0) or None,
-        appraised_value=float(appraised_value) if appraised_value else None,
+        purchase_price=price,
+        appraised_value=None if value is None else float(value),
         subordinate_liens=float(loan.get("subordinate_liens", 0)),
-        transaction_type=loan.get("purpose", "purchase"),
+        transaction_type=purpose,
     ).as_dict()
+    if on_estimate:
+        result["value_basis_reason"] = "estimated value — no appraisal or contract price on file"
+    return result
 
 
 # -- vendors -------------------------------------------------------------

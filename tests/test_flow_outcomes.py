@@ -351,3 +351,21 @@ def test_a_refused_exception_is_recorded_as_a_denial_throughout(db):
     assert "43% maximum" in reason and "OV-DTI-02" in reason
     [notice] = notices(db, loan)
     assert "43% maximum" in notice["reasons_json"]
+
+
+# -- files without a contract price ----------------------------------------
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [{"loan.purchase_price": 0}, {"loan.purpose": "refinance", "loan.purchase_price": 0}],
+    ids=["purchase-without-a-price", "refinance"],
+)
+def test_ltv_uses_the_estimated_value_when_there_is_no_price(db, patch):
+    loan = seed(1, "NO-PRICE", patch)
+
+    state = run(loan).state
+
+    assert state.decision == Decision.APPROVED
+    assert state.ltv["ltv"] == 80.0
+    assert "estimated value" in state.ltv["value_basis_reason"]
