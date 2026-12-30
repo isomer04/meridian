@@ -42,11 +42,12 @@ from .core.errors import (
 from .core.events import emit
 from .core.policy import PolicyContext
 from .core.saga import Saga, SagaStep
-from .judgment import Judgment, StubJudgment, timed
+from .judgment import Judgment, StubJudgment, timed, value_acceptance_blockers
 from .models import ADVERSE_ACTION_DAYS, Citation, Decision, IncomeType, LoanState
 
 # A mixed file has business returns in it, so it asks the self-employed questions too.
 SELF_EMPLOYED_TYPES = (IncomeType.SELF_EMPLOYED, IncomeType.MIXED)
+APPROVALS = (Decision.APPROVED, Decision.APPROVED_WITH_CONDITIONS)
 from .tools import (
     LEDGER,
     bind_run_context,
@@ -530,6 +531,20 @@ class OriginationFlow(Flow[LoanState]):
 
         st.value_acceptance_exercised = bool(decision["exercise"])
         st.collateral_rationale = decision["rationale"]
+        # Skipping the appraisal needs an offer from DU and none of the OV-VA-01 blockers.
+        # Both are typed facts, so they are checked here and not left to the judgment.
+        blockers = (
+            value_acceptance_blockers(st.property)
+            if st.value_acceptance_offered
+            else ["DU made no value acceptance offer (fannie:B4-1.4-10)"]
+        )
+        if st.value_acceptance_exercised and blockers:
+            st.value_acceptance_exercised = False
+            st.collateral_rationale = (
+                f"Full appraisal required: {'; '.join(blockers)}. The collateral judgment to "
+                "skip it was not applied."
+            )
+            self._record_override("value_acceptance_not_allowed", st.collateral_rationale)
         for corpus, section, claim in decision.get("citations", []):
             st.citations.append(
                 Citation(
@@ -650,7 +665,7 @@ class OriginationFlow(Flow[LoanState]):
         )
 
         with self._timed("underwriter_agent", "reconcile DU findings against overlays"):
-            uw = self.judgment.underwrite(st, research)
+            uw = self._hold_to_policy(self.judgment.underwrite(st, research))
         st.decision = uw["decision"]
         st.decision_rationale = uw["rationale"]
         st.conditions = uw["conditions"]
@@ -673,6 +688,40 @@ class OriginationFlow(Flow[LoanState]):
 
         self._persist("underwritten")
         return "underwritten"
+
+    def _hold_to_policy(self, uw: dict[str, Any]) -> dict[str, Any]:
+        """Keep an approval inside rules that are not a matter of judgment.
+
+        A model may decline a file the rules would pass. That is judgment, and gate G1
+        puts it in front of a person. It may not approve a file that an overlay or DU rules
+        out, and it may not avoid gate G2 by leaving the exception out of its answer
+        (ADR-0010). With the rule-based judgment this changes nothing.
+        """
+        if uw["decision"] not in APPROVALS:
+            return uw
+        rules = StubJudgment().evaluate_overlays(self.state)
+        if rules["decision"] not in APPROVALS:
+            rationale = (
+                "SUSPENDED. The underwriting judgment was to approve, but the fixed rules do "
+                f"not allow it. {rules['rationale']}"
+            )
+            self._record_override("approval_not_allowed", rationale)
+            return uw | {"decision": Decision.SUSPENDED, "rationale": rationale}
+        exceptions = [c for c in rules["overlay_conflicts"] if c.get("exception_granted")]
+        if exceptions and not any(c.get("exception_granted") for c in uw["overlay_conflicts"]):
+            self._record_override(
+                "exception_not_declared",
+                "the underwriting judgment used an overlay exception without saying so; "
+                "gate G2 applies",
+            )
+            return uw | {"overlay_conflicts": [*uw["overlay_conflicts"], *exceptions]}
+        return uw
+
+    def _record_override(self, kind: str, detail: str) -> None:
+        """A judgment that the code did not follow stays visible on the loan record."""
+        self.state.behavior_findings.append({"severity": "high", "kind": kind, "detail": detail})
+        self.state.errors.append(detail)
+        emit("behavior.mismatch", actor="flow", loan_id=self.loan_id, finding=kind, detail=detail)
 
     def _research_questions(self) -> list[str]:
         """Derived from typed state, in two tiers.
@@ -741,22 +790,35 @@ class OriginationFlow(Flow[LoanState]):
     def route_decision(self, _: str) -> str:
         """Deterministic: branches on the typed `Decision` enum.
 
-        Approval is the *allowlist*, not the fallback. Testing `== DENIED` and treating
-        everything else as approved routed `None`, `INCOMPLETE` and `SUSPENDED` — every
-        state that means "we could not decide this" — into the approved branch. A file that
-        failed to reach a decision is not an approved file.
+        Approval and denial are both *allowlists*. Anything else means "we could not decide
+        this", and a file nobody decided is neither approved nor denied. Sending it down the
+        denial branch issued the borrower an adverse action notice, possibly with no reasons.
         """
-        approved = (Decision.APPROVED, Decision.APPROVED_WITH_CONDITIONS)
-        return "approved" if self.state.decision in approved else "denied"
+        if self.state.decision in APPROVALS:
+            return "approved"
+        return "denied" if self.state.decision == Decision.DENIED else "suspended"
 
-    @listen("approved")
-    def governance(self) -> str:
+    def _run_qc(self) -> dict[str, Any]:
         st = self.state
         with self._timed("compliance_qc_agent", "verify citations and ECOA compliance"):
             qc = self.judgment.qc_review(st)
         st.qc_findings = qc["findings"]
         st.qc_passed = qc["passed"]
         st.citations = qc["citations"]
+        return qc
+
+    @listen("suspended")
+    def hold_for_review(self) -> str:
+        """No decision, so no notice and nothing unwound. The file waits for a person."""
+        self.state.decision = Decision.SUSPENDED
+        self._run_qc()
+        self._finish("suspended")
+        return "complete"
+
+    @listen("approved")
+    def governance(self) -> str:
+        st = self.state
+        qc = self._run_qc()
         if not qc["passed"]:
             # QC is a control, and a control whose failure still produces an approval is
             # decoration. A critical or high finding — a hallucinated citation, a
@@ -784,11 +846,7 @@ class OriginationFlow(Flow[LoanState]):
         an unverified section would itself be the compliance event.
         """
         st = self.state
-        with self._timed("compliance_qc_agent", "verify citations and ECOA compliance"):
-            qc = self.judgment.qc_review(st)
-        st.qc_findings = qc["findings"]
-        st.qc_passed = qc["passed"]
-        st.citations = qc["citations"]
+        qc = self._run_qc()
 
         if not qc["passed"]:
             if self._require_approval(

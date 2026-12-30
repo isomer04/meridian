@@ -207,3 +207,124 @@ def test_the_notice_clock_starts_when_the_application_was_complete(db):
     assert notice["issued_on"] == date.today().isoformat()
     assert notice["due_on"] == (applied_on + timedelta(days=30)).isoformat()
     assert state.le_due_on == state.le_deadline(applied_on)
+
+
+# -- what a judgment may not decide ----------------------------------------
+
+
+class Override(StubJudgment):
+    """Rule-based judgment with chosen answers replaced, standing in for a model."""
+
+    name = "crew"
+    roster = "production"
+
+    def __init__(self, **answers: dict[str, Any]) -> None:
+        self.answers = answers
+
+    def collateral_decision(self, st):
+        return super().collateral_decision(st) | self.answers.get("collateral", {})
+
+    def underwrite(self, st, research):
+        return super().underwrite(st, research) | self.answers.get("underwrite", {})
+
+
+APPROVE = {"decision": Decision.APPROVED, "rationale": "Looks fine.", "overlay_conflicts": []}
+
+
+@pytest.mark.parametrize(
+    ("recommendation", "eligibility"),
+    [("Refer with Caution", "Ineligible"), ("Approve", "Ineligible"), ("Out of Scope", "Eligible")],
+)
+def test_a_file_du_did_not_clear_is_not_approved(db, recommendation, eligibility):
+    loan = seed(
+        1,
+        "DU-NO",
+        {
+            "vendor_fixtures.aus.recommendation": recommendation,
+            "vendor_fixtures.aus.eligibility": eligibility,
+        },
+    )
+
+    state = run(loan).state
+
+    assert state.decision == Decision.SUSPENDED
+    assert f"{recommendation}/{eligibility}" in state.decision_rationale
+
+
+def test_a_non_warrantable_condominium_is_denied(db):
+    loan = seed(2, "CONDO", {"property.project_warrantable": False})
+
+    state = run(loan).state
+
+    assert state.decision == Decision.DENIED
+    assert any("not warrantable" in reason for reason in state.adverse_action_reasons)
+
+
+def test_a_suspended_file_gets_no_denial_notice_and_keeps_its_lock(db):
+    """An unrecognised decision from a model becomes SUSPENDED, with no reasons attached."""
+    undecided = Override(
+        underwrite={"decision": Decision.SUSPENDED, "adverse_action_reasons": []}
+    )
+    loan = seed(1, "UNDECIDED")
+
+    state = run(loan, undecided).state
+
+    assert state.decision == Decision.SUSPENDED
+    assert notices(db, loan) == []
+    assert state.saga_report == []
+    assert db.load_loan_state(loan)["status"] == "suspended"
+
+
+def test_a_model_cannot_skip_an_appraisal_du_did_not_waive(db):
+    loan = seed(3, "NO-OFFER")
+
+    state = run(loan, Override(collateral={"exercise": True})).state
+
+    assert state.value_acceptance_exercised is False
+    assert db.vendor_call_count("amc", "order", loan) == 1
+    assert state.decision == Decision.DENIED, "the low appraisal has to be seen"
+    assert [f["kind"] for f in state.behavior_findings] == ["value_acceptance_not_allowed"]
+
+
+def test_a_model_cannot_accept_an_offer_that_ov_va_01_forbids(db):
+    loan = seed(1, "DISASTER", {"property.in_disaster_area": True})
+
+    state = run(loan, Override(collateral={"exercise": True})).state
+
+    assert state.value_acceptance_exercised is False
+    assert "disaster area" in state.collateral_rationale
+
+
+def test_a_model_cannot_approve_a_file_an_overlay_rules_out(db):
+    loan = seed(
+        1,
+        "LOW-SCORE",
+        {"vendor_fixtures.credit.scores": {"equifax": 600, "experian": 610, "transunion": 620}},
+    )
+
+    state = run(loan, Override(underwrite=APPROVE)).state
+
+    assert state.decision == Decision.SUSPENDED
+    assert "credit score 610" in state.decision_rationale
+    assert notices(db, loan) == []
+
+
+def test_a_model_cannot_avoid_the_exception_gate_by_not_mentioning_it(db):
+    loan = seed(2, "QUIET-EXCEPTION")
+
+    with pytest.raises(ApprovalRequired, match="G2"):
+        run(loan, Override(underwrite=APPROVE), auto_approve=False)
+
+
+def test_a_model_may_still_decline_a_file_the_rules_would_pass(db):
+    declined = Override(
+        underwrite={
+            "decision": Decision.DENIED,
+            "rationale": "Income is not stable enough.",
+            "adverse_action_reasons": ["income is not stable enough"],
+        }
+    )
+    loan = seed(1, "DECLINED")
+
+    with pytest.raises(ApprovalRequired, match="G1"):
+        run(loan, declined, auto_approve=False)

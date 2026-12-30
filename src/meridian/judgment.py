@@ -101,6 +101,20 @@ def _classify_condition(text: str) -> ConditionType:
     return ConditionType.PTF
 
 
+def value_acceptance_blockers(prop: dict[str, Any]) -> list[str]:
+    """The OV-VA-01 disqualifiers that typed property facts can establish."""
+    blockers: list[str] = []
+    if prop.get("rural"):
+        blockers.append("property is in a rural market with limited comparable sales (OV-VA-01.1)")
+    if prop.get("occupancy") in ("second_home", "investment"):
+        blockers.append(f"subject is a {prop.get('occupancy', '').replace('_', ' ')} (OV-VA-01.3)")
+    if prop.get("in_disaster_area"):
+        blockers.append("property is in a declared disaster area (OV-VA-01.4)")
+    if prop.get("unique"):
+        blockers.append("property is non-conforming for its market (OV-VA-01.2)")
+    return blockers
+
+
 class StubJudgment:
     """Deterministic judgment. Rules where an agent would reason."""
 
@@ -269,18 +283,7 @@ class StubJudgment:
         """
         va = st.aus_findings.get("value_acceptance") or {}
         offered = bool(va.get("offered"))
-        p = st.property
-        blockers: list[str] = []
-        if p.get("rural"):
-            blockers.append("property is in a rural market with limited comparable sales (OV-VA-01.1)")
-        if p.get("occupancy") in ("second_home", "investment"):
-            blockers.append(
-                f"subject is a {p.get('occupancy', '').replace('_', ' ')} (OV-VA-01.3)"
-            )
-        if p.get("in_disaster_area"):
-            blockers.append("property is in a declared disaster area (OV-VA-01.4)")
-        if p.get("unique"):
-            blockers.append("property is non-conforming for its market (OV-VA-01.2)")
+        blockers = value_acceptance_blockers(st.property)
 
         if not offered:
             return {
@@ -397,6 +400,23 @@ class StubJudgment:
         whether *this* lender will buy it (OV-GEN-01).
         """
         set_actor("underwriter_agent")
+        result = self.evaluate_overlays(st)
+        emit(
+            "decision",
+            actor="underwriter_agent",
+            loan_id=st.loan_id,
+            decision=result["decision"].value,
+            overlay_conflicts=len(result["overlay_conflicts"]),
+            conditions=len(result["conditions"]),
+        )
+        return result
+
+    def evaluate_overlays(self, st: LoanState) -> dict[str, Any]:
+        """The overlay rules applied to typed state. No events, no side effects.
+
+        `underwrite` returns this as the stub's decision. The Flow also uses it as the
+        limit on what a model may approve, so the rules are written down once.
+        """
         occ = st.property.get("occupancy", "primary_residence")
         score = int(st.credit.get("qualifying_score", 0))
         dti = float(st.dti.get("back_end_ratio", 0))
@@ -598,6 +618,21 @@ class StubJudgment:
                     citation="overlays:OV-COND-01",
                 )
             )
+            if st.property.get("project_warrantable") is False:
+                hard_fails.append(
+                    "the condominium project is not warrantable, and OV-COND-01 makes such a "
+                    "project ineligible"
+                )
+                conflicts.append(
+                    {
+                        "dimension": "condominium_project",
+                        "agency": f"DU {du_rec}/{du_elig}",
+                        "overlay": "warrantable project required",
+                        "actual": "not warrantable",
+                        "binds": "overlay",
+                        "citation": "overlays:OV-COND-01",
+                    }
+                )
 
         # -- MI
         if st.ltv.get("mi_required"):
@@ -645,6 +680,16 @@ class StubJudgment:
                 "The file fails on: " + "; ".join(hard_fails) + "."
             )
             adverse = hard_fails
+        elif (du_rec, du_elig) != ("Approve", "Eligible"):
+            # The overlays sit on top of agency eligibility. Clearing them does not supply it.
+            decision = Decision.SUSPENDED
+            rationale = (
+                f"SUSPENDED. Desktop Underwriter returned {du_rec or 'nothing'}/"
+                f"{du_elig or 'nothing'}, so agency eligibility is not established. The file "
+                "clears the overlays, but an overlay only adds to the agency guideline "
+                "(overlays:OV-GEN-01). A person has to underwrite it manually."
+            )
+            adverse = []
         elif any(c.kind == ConditionType.PTD for c in conditions):
             decision = Decision.APPROVED_WITH_CONDITIONS
             rationale = (
@@ -671,14 +716,6 @@ class StubJudgment:
             )
             adverse = []
 
-        emit(
-            "decision",
-            actor="underwriter_agent",
-            loan_id=st.loan_id,
-            decision=decision.value,
-            overlay_conflicts=len(conflicts),
-            conditions=len(conditions),
-        )
         return {
             "decision": decision,
             "rationale": rationale,
