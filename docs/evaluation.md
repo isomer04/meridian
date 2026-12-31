@@ -16,7 +16,8 @@ met, a free option that should be declined, and a file that is not legally an ap
 Each evaluation case resets `meridian.core.db` to an isolated database in the evaluation work
 directory. Evaluations therefore do not read or write the application's `meridian.db`.
 
-The report has five headline measures, plus cost/latency and retrieval diagnostics.
+The report has five headline measures, plus file outcome, cost/latency and retrieval diagnostics.
+A file that crashes counts as a wrong decision, and a run that crashes never counts as agreement.
 
 | Metric | What it measures |
 |---|---|
@@ -25,6 +26,10 @@ The report has five headline measures, plus cost/latency and retrieval diagnosti
 | **Handoff correctness** | demo roster only: did the specialist-attributed calculator call actually appear in the ledger? |
 | **Tool-call precision / recall** | conditional tool calling, quantified. A W-2 file must never reach `calc_self_employed_income` |
 | **Run-to-run variance** | same file × N runs → how often the same decision |
+
+File outcomes compare what happened on each file with what the golden set says should have
+happened: income type, value acceptance, appraisal order, overlay conflicts, unwind order and
+adverse action notice. A miss there fails the run, the same as a wrong decision.
 
 Cost and latency are aggregated per agent across evaluated runs, with totals and mean latency;
 retrieval diagnostics report rounds, sufficiency, and cap adherence when observed. "Which agent

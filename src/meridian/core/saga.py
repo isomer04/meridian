@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .db import Database, get_db
-from .errors import CompensationError, InDoubt, PolicyViolation
+from .errors import CompensationError, InDoubt, PolicyViolation, VendorError, VendorErrorText
 from .events import emit
 from .idempotency import COMPLETE, IN_DOUBT, lookup as idem_lookup
 from .idempotency import (
@@ -42,6 +42,9 @@ class SagaStep:
     compensate: Callable[..., Any] | None = None
     compensation_note: str = ""
     compensatable: bool = True
+    # True only for a read-only call. A failed attempt then leaves nothing behind, so its
+    # key is released and the next run may simply try again.
+    retry_safe: bool = False
 
 
 @dataclass
@@ -77,6 +80,9 @@ class Saga:
         key = make_key(self.loan_id, step_name, epoch)
 
         state, cached = lookup_state(self.db, key)
+        if state == COMPLETE and _is_saved_outage(cached.get("value")):
+            self._forget_saved_outage(step, key)
+            state, cached = lookup_state(self.db, key)
         if state == COMPLETE:
             emit(
                 "saga.execute",
@@ -88,7 +94,7 @@ class Saga:
             with self.db.transaction():
                 self._log(step_name, "execute", "replayed", key, {"idempotent": True})
             value = cached.get("value")
-            self.completed.append(StepRecord(step_name, value, key))
+            self._remember(StepRecord(step_name, value, key))
             return value
         if state == IN_DOUBT:
             # A previous attempt reserved this key and never came back to fill it in. The
@@ -112,6 +118,9 @@ class Saga:
             idem_reserve(self.db, key, self.loan_id, step_name, epoch)
         try:
             result = step.execute(loan_id=self.loan_id, **kwargs)
+            if isinstance(result, VendorErrorText):
+                # The gateway hands agents a vendor failure as text. Here it is a failure.
+                raise result.error
         except PolicyViolation as exc:
             # A control, not a vendor failure. The gate refused *before* the vendor was
             # reached, so the reservation is released — the side effect provably did not
@@ -123,7 +132,10 @@ class Saga:
         except Exception as exc:
             # Deliberately *not* released. Anything that got as far as the vendor and then
             # failed is in doubt, and the reservation is the only record that it was tried.
+            # The exception is a read-only step, where a second attempt costs nothing.
             with self.db.transaction():
+                if step.retry_safe and isinstance(exc, VendorError):
+                    idem_release(self.db, key)
                 self._log(step_name, "execute", "error", key, {"error": str(exc)})
             raise
 
@@ -132,9 +144,66 @@ class Saga:
         with self.db.transaction():
             idem_record(self.db, key, self.loan_id, step_name, epoch, {"value": result})
             self._log(step_name, "execute", "ok", key, {"result": _summarize(result)})
-        self.completed.append(StepRecord(step_name, result, key))
+        self._remember(StepRecord(step_name, result, key))
         emit("saga.execute", actor=step_name, loan_id=self.loan_id, outcome="ok")
         return result
+
+    def _remember(self, record: StepRecord) -> None:
+        """Hold each completed step once, however often it is replayed.
+
+        A resumed run calls `restore()` and then replays every step. Appending both times
+        left two records per step, so a denial released the lock twice and cancelled the
+        appraisal twice — the second time from the stale record, which claimed a refund.
+        The newest record wins because it is the object the flow holds and updates.
+        """
+        if record.key in self._undone_keys():
+            return
+        for i, known in enumerate(self.completed):
+            if known.key == record.key:
+                self.completed[i] = record
+                return
+        self.completed.append(record)
+
+    def _forget_saved_outage(self, step: SagaStep, key: str) -> None:
+        """Older versions saved a vendor outage as the step's answer.
+
+        Databases written then still hold that text. The call was tried and its outcome is
+        unknown, so it goes back to in doubt, or to not attempted for a read-only step.
+        """
+        with self.db.transaction():
+            self.db.execute("UPDATE idempotency_keys SET response_json = NULL WHERE key = ?", (key,))
+            if step.retry_safe:
+                idem_release(self.db, key)
+
+    def holds(self, step_name: str) -> bool:
+        """Whether the step is done and has not been undone."""
+        return any(r.name == step_name for r in self.completed)
+
+    def amend(self, step_name: str, result: Any) -> None:
+        """Save what was learned about a completed step after it returned.
+
+        A later run rebuilds the step from the saved response. Without this it would cancel
+        an appraisal that was already inspected and report the fee as refunded.
+        """
+        epoch = self.db.attempt_epoch(self.loan_id)
+        key = make_key(self.loan_id, step_name, epoch)
+        with self.db.transaction():
+            idem_record(self.db, key, self.loan_id, step_name, epoch, {"value": result})
+
+    def unwound(self) -> bool:
+        """Whether this attempt has already had a step undone."""
+        epoch = self.db.attempt_epoch(self.loan_id)
+        undone = self._undone_keys()
+        return any(make_key(self.loan_id, name, epoch) in undone for name in self.steps)
+
+    def _undone_keys(self) -> set[str]:
+        """Keys already compensated. Final: doing the step again needs a new epoch."""
+        rows = self.db.query(
+            """SELECT DISTINCT idempotency_key FROM saga_log
+                WHERE loan_id = ? AND phase = 'compensate' AND outcome = 'ok'""",
+            (self.loan_id,),
+        )
+        return {r["idempotency_key"] for r in rows if r["idempotency_key"]}
 
     # -- unwind ----------------------------------------------------------
 
@@ -238,30 +307,34 @@ class Saga:
         rebuilt state.
         """
         history = self.db.saga_history(self.loan_id)
-        latest: dict[str, dict[str, Any]] = {}
+        # Only a *successful* compensation undoes a step. `none_possible` (the hard
+        # inquiry) and `skipped` are statements that nothing was undone, so those steps
+        # stay completed. A replay logged after the compensation does not redo anything.
+        undone = self._undone_keys()
+        first: dict[str, dict[str, Any]] = {}
         for h in history:
-            if h["phase"] not in ("execute", "compensate"):
+            if h["phase"] != "execute" or h["outcome"] not in ("ok", "replayed"):
                 continue
-            if h["phase"] == "execute" and h["outcome"] not in ("ok", "replayed"):
+            if h["key"] in undone:
                 continue
-            # Only a *successful* compensation undoes a step. `none_possible` (the hard
-            # inquiry) and `skipped` are statements that nothing was undone, so those
-            # steps stay completed.
-            if h["phase"] == "compensate" and h["outcome"] != "ok":
-                continue
-            # `saga_history` is ordered by id, so the last write per key wins.
-            latest[h["key"] or f"__nokey__{h['step']}__{h['id']}"] = h
+            # The first entry per key, because that is when the step happened. Taking the
+            # time of a later replay moved the step to the end and changed the unwind order.
+            first.setdefault(h["key"] or f"__nokey__{h['step']}__{h['id']}", h)
 
         out: list[StepRecord] = []
-        for h in latest.values():
-            if h["phase"] != "execute":
-                continue
+        for h in first.values():
             cached = idem_lookup(self.db, h["key"]) if h["key"] else None
             value = cached.get("value") if cached else h["detail"].get("result")
+            if _is_saved_outage(value):
+                continue
             out.append(StepRecord(h["step"], value, h["key"] or "", h["ts"]))
         out.sort(key=lambda r: r.ts)
         self.completed = out
         return out
+
+
+def _is_saved_outage(value: Any) -> bool:
+    return isinstance(value, str) and value.startswith("VENDOR ERROR:")
 
 
 def _summarize(value: Any, limit: int = 600) -> Any:

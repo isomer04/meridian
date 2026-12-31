@@ -119,15 +119,13 @@ def calc_self_employed_income(
     add_backs = add_backs or {}
     deductions = deductions or {}
 
-    annual_by_year: list[float] = []
+    # Both lists end with the most recent year, so a shorter one is missing its *oldest*
+    # years. Pairing them from the front added last year's K-1 to the year before and could
+    # turn a growing business into a declining one.
     n = max(len(schedule_c_net), len(k1_ordinary))
-    for i in range(n):
-        base = 0.0
-        if i < len(schedule_c_net):
-            base += schedule_c_net[i]
-        if i < len(k1_ordinary):
-            base += k1_ordinary[i]
-        annual_by_year.append(base)
+    schedule_c_net = [0.0] * (n - len(schedule_c_net)) + schedule_c_net
+    k1_ordinary = [0.0] * (n - len(k1_ordinary)) + k1_ordinary
+    annual_by_year = [c + k for c, k in zip(schedule_c_net, k1_ordinary)]
 
     total_add_backs = _r(sum(add_backs.values()))
     total_deductions = _r(sum(deductions.values()))

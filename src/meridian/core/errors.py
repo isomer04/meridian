@@ -1,5 +1,4 @@
-"""Six error classes — `MeridianError` and the five that specialise it — and the
-distinction between two of them is the whole point.
+"""The error classes, and the distinction between two of them is the whole point.
 
 `VendorError` is handed back to the agent as a string. A bureau timeout is worth
 reasoning about — retry, try the other bureau, note it as a condition.
@@ -26,6 +25,22 @@ class VendorError(MeridianError):
         self.vendor = vendor
         self.retryable = retryable
         super().__init__(f"[{vendor}] {message}")
+
+
+class VendorErrorText(str):
+    """A `VendorError` rendered as tool output, and still recognisable as a failure.
+
+    An agent reads it as an ordinary string. The saga must not: a plain string looks like
+    a vendor response, and recording it as one marks the step complete, so every later
+    run replays the outage instead of calling the vendor again.
+    """
+
+    error: VendorError
+
+    def __new__(cls, text: str, error: VendorError) -> "VendorErrorText":
+        obj = super().__new__(cls, text)
+        obj.error = error
+        return obj
 
 
 class PolicyViolation(MeridianError):
@@ -60,6 +75,19 @@ class InDoubt(MeridianError):
             f"IN DOUBT[{step_name}]: {loan_id} has a reserved but unfilled idempotency key "
             f"{key[:12]} — a prior attempt may already have fired this side effect"
         )
+
+
+class FileSuspended(MeridianError):
+    """The file cannot be decided on what is currently known.
+
+    Raised after the reason is on the loan record. A vendor that did not answer is not a
+    fact about the borrower, so it must never turn into an approval or a denial.
+    """
+
+    def __init__(self, message: str):
+        # Same marker as `ApprovalRequired`: each caller renders this itself.
+        self._flow_listener_logged = True
+        super().__init__(message)
 
 
 class ProcessKilled(MeridianError):

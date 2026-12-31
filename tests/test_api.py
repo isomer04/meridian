@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from threading import Event as ThreadEvent
 
@@ -80,6 +81,19 @@ def _sse_frames(body: str) -> list[tuple[int | None, dict[str, object]]]:
 
 def _sse_payloads(body: str) -> list[dict[str, object]]:
     return [payload for _, payload in _sse_frames(body)]
+
+
+@pytest.mark.parametrize(("configured", "expected"), [(None, "true"), ("false", "false")])
+def test_the_api_turns_crewai_telemetry_off_unless_told_otherwise(
+    monkeypatch, configured, expected
+):
+    monkeypatch.delenv("CREWAI_DISABLE_TELEMETRY", raising=False)
+    if configured is not None:
+        monkeypatch.setenv("CREWAI_DISABLE_TELEMETRY", configured)
+
+    create_app()
+
+    assert os.environ["CREWAI_DISABLE_TELEMETRY"] == expected
 
 
 def test_system_scenarios_and_error_response_models(client):
@@ -259,6 +273,13 @@ def test_approval_queue_and_decision_round_trip(client, api_db):
     )
     assert stale.status_code == 409
     assert stale.json()["code"] == "stale_approval"
+
+    reserved_name = test_client.post(
+        "/api/v1/approvals/MER-9001/G2/decision",
+        json={"artifact_digest": digest, "decision": "approved", "approver": "auto-approve"},
+    )
+    assert reserved_name.status_code == 422
+    assert "reserved" in reserved_name.json()["message"]
 
     decided = test_client.post(
         "/api/v1/approvals/MER-9001/G2/decision",

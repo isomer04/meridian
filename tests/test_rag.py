@@ -72,3 +72,27 @@ def test_golden_citation_cases_expose_the_semantic_inversion_gap():
 
     assert all(v["verified"] for v in lexical), "both cases intentionally pass the lexical floor"
     assert [c["entailed"] for c in cases] == [True, False]
+
+
+@pytest.mark.parametrize(
+    ("section", "claim", "verified"),
+    [
+        ("OV-LTV-01", "the maximum loan-to-value ratio is 95 percent on a primary residence", True),
+        ("OV-LTV-01", "the maximum loan-to-value ratio is 9 percent on a primary residence", False),
+        ("OV-DTI-01", "maximum total debt-to-income ratio of 4 percent for a salaried borrower", False),
+        ("OV-DTI-02", "the exception requires reserves of 6 months of the housing expense", True),
+        ("OV-DTI-02", "the exception requires reserves of 5 months of the housing expense", False),
+        ("OV-SE-01", "a minimum of 2 years of self-employment history", True),
+        ("OV-VA-01", "exercising the offer removes a $600 borrower cost", True),
+    ],
+)
+def test_a_threshold_must_match_the_section_as_a_whole_number(section, claim, verified):
+    assert verify_citation("overlays", section, claim)["verified"] is verified
+
+
+def test_numbers_are_read_from_digits_and_words():
+    from meridian.rag.tools import _numbers
+
+    assert _numbers("ninety-five percent, twenty days, two-year average, $1,250.50") == {
+        "95", "20", "2", "1250.5",
+    }

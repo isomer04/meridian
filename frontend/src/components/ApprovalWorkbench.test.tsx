@@ -61,6 +61,15 @@ describe("ApprovalWorkbench", () => {
     ).toBeInTheDocument();
   });
 
+  it("counts the findings behind a QC failure", async () => {
+    const failure = approvalForGate("G4");
+    vi.mocked(api.approvals).mockResolvedValue([
+      { ...failure, artifact: { kind: "qc_failure", findings: [{ severity: "high" }, { severity: "medium" }] } },
+    ]);
+    render(<ApprovalWorkbench />);
+    expect((await screen.findAllByText(/QC failure — 2 finding\(s\)/)).length).toBeGreaterThan(0);
+  });
+
   it("preselects the oldest pending item and labels its gate", async () => {
     vi.mocked(api.approvals).mockResolvedValue([g1, g2]);
     render(<ApprovalWorkbench />);

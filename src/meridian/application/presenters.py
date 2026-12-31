@@ -147,6 +147,7 @@ def present_loan_state(
             for row in state.saga_report
         ],
         notices=notices,
+        approvals=[present_approval(row) for row in state.approvals],
         cycle_time=cycle_time,
         agent_runs=[AgentRunView.model_validate(run.model_dump()) for run in state.agent_runs],
         tri_merge_calls=db.vendor_call_count("credit_bureau", "tri_merge", state.loan_id),

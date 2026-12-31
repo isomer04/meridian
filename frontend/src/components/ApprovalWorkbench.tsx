@@ -21,7 +21,7 @@ function artifactSummary(artifact: Record<string, unknown>): string {
     case "denial": return `Denial — ${Array.isArray(artifact.reasons) ? artifact.reasons.length : 0} adverse-action reason(s)`;
     case "overlay_exception": return `Overlay exception — ${Array.isArray(artifact.conflicts) ? artifact.conflicts.length : 0} conflict(s) granted`;
     case "decline_value_acceptance": return `Decline value acceptance — $${artifact.cost_usd ?? "?"} / ~${artifact.estimated_delay_days ?? "?"} days`;
-    case "qc_failure": return `QC failure — ${Array.isArray(artifact.qc_findings) ? artifact.qc_findings.length : 0} finding(s)`;
+    case "qc_failure": return `QC failure — ${Array.isArray(artifact.findings) ? artifact.findings.length : 0} finding(s)`;
     default: return kind.replaceAll("_", " ");
   }
 }

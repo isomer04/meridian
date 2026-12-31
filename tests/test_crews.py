@@ -30,7 +30,7 @@ from meridian.core import db as db_mod  # noqa: E402
 from meridian.core.errors import MeridianError  # noqa: E402
 from meridian.crews._base import citations_must_resolve  # noqa: E402
 from meridian.crews.llm import METER, MeteredLLM  # noqa: E402
-from meridian.models import Decision, IncomeType, LoanState  # noqa: E402
+from meridian.models import Citation, Decision, IncomeType, LoanState  # noqa: E402
 from meridian.vendors.fixtures import by_number  # noqa: E402
 
 
@@ -323,6 +323,32 @@ def test_crew_judgment_runs_the_whole_flow(db):
     assert {"decide_collateral", "underwrite_file", "qc_review"} <= set(judgment._llm._calls)
 
 
+def test_model_usage_reaches_the_loan_record(db):
+    """The calls were metered and then never read, so live runs reported $0."""
+    from meridian.crews import CrewJudgment
+    from meridian.flow import OriginationFlow
+
+    class MeteredScript(ScriptedLLM):
+        def call(self, messages, **kwargs):  # type: ignore[override]
+            METER.add("role name", "task", "gpt-4o-mini", 0.5, 1_000_000, 500_000, replayed=False)
+            return super().call(messages, **kwargs)
+
+    scenario = by_number(1)
+    judgment = CrewJudgment(mode="live")
+    judgment._llm = MeteredScript(SCRIPT)
+    judgment.bind = lambda scenario_name: None
+
+    flow = OriginationFlow(loan_id=scenario["loan_id"], judgment=judgment, mode="live")
+    flow.kickoff()
+
+    runs = {r.agent: r for r in flow.state.agent_runs}
+    assert set(runs) == set(CrewJudgment.PRODUCTION_AGENTS)
+    # One call at $0.15 per million in and $0.60 per million out.
+    assert runs["collateral_agent"].usd == 0.45
+    assert runs["collateral_agent"].prompt_tokens == 1_000_000
+    assert flow.state.total_usd() == pytest.approx(sum(r["usd"] for r in METER.rows))
+
+
 def test_crew_and_stub_agree_on_the_scenario_1_decision(db):
     """If the two judgments disagree, the judgment changed. If both are wrong, the
     orchestration is. That is the diagnostic this seam buys."""
@@ -376,6 +402,74 @@ def test_qc_floor_catches_what_the_agent_missed(db):
     assert "adverse_action_due" in kinds
     assert result["passed"] is False, "critical findings must fail the review"
     assert result["citation_validity_rate"] == 0.0
+
+
+def qc_with(agent_report: dict, **state) -> dict:
+    """Run the crew's QC review with a scripted answer from the QC agent."""
+    from meridian.crews import CrewJudgment
+
+    judgment = CrewJudgment(mode="live")
+    judgment._llm = ScriptedLLM(SCRIPT | {"qc_review": json.dumps(agent_report)})
+    return judgment.qc_review(LoanState(loan_id="L-QC", **state))
+
+
+def test_an_agent_note_cannot_replace_a_failed_deterministic_check(db):
+    """'info: none found' names the same topic as the critical finding, and hid it."""
+    result = qc_with(
+        {
+            "findings": [
+                {"severity": "info", "kind": "prohibited_basis", "detail": "none found"},
+                {"severity": "info", "kind": "citation", "detail": "OV-NOPE-01 reviewed"},
+            ],
+            "passed": True,
+        },
+        decision=Decision.APPROVED,
+        decision_rationale="Approved despite the applicant's marital status.",
+        citations=[Citation(corpus="overlays", section="OV-NOPE-01", claim="anything")],
+    )
+
+    assert {"critical", "high"} <= {f["severity"] for f in result["findings"]}
+    assert result["passed"] is False
+
+
+@pytest.mark.parametrize(
+    ("severity", "passed"),
+    [("High", False), (" CRITICAL ", False), ("blocker", False), ("Low", True), ("medium", True)],
+)
+def test_the_qc_verdict_reads_severity_words_as_a_person_would(db, severity, passed):
+    result = qc_with(
+        {"findings": [{"severity": severity, "kind": "wording", "detail": "x"}], "passed": True},
+        decision=Decision.APPROVED,
+    )
+    assert result["passed"] is passed
+
+
+def test_a_file_the_qc_agent_did_not_pass_does_not_pass(db):
+    result = qc_with({"findings": [], "passed": False}, decision=Decision.APPROVED)
+
+    assert result["passed"] is False
+    assert [f["kind"] for f in result["findings"]] == ["review_not_passed"]
+
+
+def test_underwriter_answers_are_read_without_guessing(db):
+    from meridian.crews import CrewJudgment
+
+    answer = json.loads(SCRIPT["underwrite_file"]) | {
+        "decision": "Approved with conditions",
+        "conditions": [
+            {"kind": "Prior to docs", "description": "Letter of explanation."},
+            {"kind": "before closing docs go out", "description": "Condominium project review."},
+        ],
+    }
+    judgment = CrewJudgment(mode="live")
+    judgment._llm = ScriptedLLM(SCRIPT | {"underwrite_file": json.dumps(answer)})
+    st = LoanState(loan_id="L-UW")
+
+    result = judgment.underwrite(st, {"findings": []})
+
+    assert result["decision"] == Decision.APPROVED_WITH_CONDITIONS
+    assert [c.kind.value for c in result["conditions"]] == ["prior_to_docs", "prior_to_docs"]
+    assert "unrecognised condition type" in st.errors[-1]
 
 
 def test_entailment_judge_catches_logical_inversion_after_lexical_check(db):

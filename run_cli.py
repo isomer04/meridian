@@ -36,7 +36,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 from meridian.core import db as db_mod  # noqa: E402
 from meridian.core.quiet import quiet_crewai  # noqa: E402
-from meridian.core.errors import ApprovalRequired, ProcessKilled  # noqa: E402
+from meridian.core.errors import ApprovalRequired, FileSuspended, ProcessKilled  # noqa: E402
 from meridian.core.events import BUS, Event  # noqa: E402
 from meridian.core.replay import api_key_present, resolve_mode  # noqa: E402
 from meridian.models import Decision  # noqa: E402
@@ -87,10 +87,13 @@ def run_scenario(
         raise SystemExit(f"no scenario {number} under data/scenarios/")
 
     if fresh:
-        db_mod.reset_db("meridian.db")
+        # The configured path. A fixed "meridian.db" here ignored MERIDIAN_DB: it wiped the
+        # default database and left the one in use alone.
+        db_mod.reset_db(db_mod.DEFAULT_DB_PATH)
     db = db_mod.get_db()
-    with db.transaction():
-        db.save_loan_state(scenario["loan_id"], "new", {}, scenario=scenario["name"])
+    if db.load_loan_state(scenario["loan_id"]) is None:
+        with db.transaction():
+            db.save_loan_state(scenario["loan_id"], "new", {}, scenario=scenario["name"])
 
     mode = resolve_mode(mode)
     if auto_approve and not quiet:
@@ -124,6 +127,9 @@ def run_scenario(
     except ApprovalRequired as exc:
         print(f"\n{YELLOW}APPROVAL PAUSE: {exc}{RESET}")
         print(f"{DIM}  record a named decision, then re-run to resume from the ledger{RESET}\n")
+    except FileSuspended as exc:
+        print(f"\n{RED}FILE SUSPENDED: {exc}{RESET}")
+        print(f"{DIM}  no decision was made; the reason is on the loan record{RESET}\n")
     finally:
         if unsubscribe is not None:
             unsubscribe()
@@ -150,7 +156,8 @@ def _print_unpriced_note() -> None:
 def print_report(st, scenario: dict) -> None:
     print(f"\n{BOLD}{'═' * 78}{RESET}")
     d = st.decision.value.upper() if st.decision else "NONE"
-    tint = RED if st.decision == Decision.DENIED else GREEN
+    approved = st.decision in (Decision.APPROVED, Decision.APPROVED_WITH_CONDITIONS)
+    tint = GREEN if approved else RED if st.decision == Decision.DENIED else YELLOW
     print(f"{BOLD}  DECISION: {tint}{d}{RESET}")
     print(f"{BOLD}{'═' * 78}{RESET}")
     print(f"\n{st.decision_rationale}\n")
@@ -256,7 +263,7 @@ def show_ledger(loan_id: str) -> None:
     notices = db.query("SELECT * FROM notices WHERE loan_id = ?", (loan_id,))
     for n in notices:
         print(f"  notice: {n['kind']} issued {n['issued_on']} due {n['due_on']}  [{n['citation']}]")
-    print(f"  credit bureau tri-merge calls: {db.vendor_call_count('credit_bureau', 'tri_merge')}\n")
+    print(f"  credit bureau tri-merge calls: {credit_bureau.inquiry_count(loan_id)}\n")
 
 
 def main() -> None:
@@ -279,7 +286,7 @@ def main() -> None:
     ap.add_argument("--policy-attack", action="store_true", help="inject an attempt to order the appraisal pre-disclosure")
     ap.add_argument("--kill-after", help="saga step after which to kill the process (scenario 5)")
     ap.add_argument("--ledger", help="print saga_log for a loan id and exit")
-    ap.add_argument("--fresh", action="store_true", help="drop meridian.db first")
+    ap.add_argument("--fresh", action="store_true", help="empty the database first (MERIDIAN_DB, default meridian.db)")
     ap.add_argument("--json", action="store_true", help="dump final state as JSON")
     ap.add_argument("--verbose-crewai", action="store_true", help="show CrewAI's own panels")
     args = ap.parse_args()

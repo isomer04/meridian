@@ -636,6 +636,8 @@ export interface components {
             compensation?: components["schemas"]["CompensationView"][];
             /** Notices */
             notices?: components["schemas"]["NoticeView"][];
+            /** Approvals */
+            approvals?: components["schemas"]["ApprovalItem"][];
             cycle_time?: components["schemas"]["CycleTimeView"] | null;
             /** Agent Runs */
             agent_runs?: components["schemas"]["AgentRunView"][];
@@ -925,7 +927,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Unprocessable Entity */
+            /** @description Unprocessable Content */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -1009,7 +1011,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Unprocessable Entity */
+            /** @description Unprocessable Content */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -1176,6 +1178,15 @@ export interface operations {
                     "application/json": components["schemas"]["StartRunResponse"];
                 };
             };
+            /** @description Auto-approval is not allowed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description Intake or run not found */
             404: {
                 headers: {
@@ -1317,7 +1328,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Unprocessable Entity */
+            /** @description Unprocessable Content */
             422: {
                 headers: {
                     [name: string]: unknown;

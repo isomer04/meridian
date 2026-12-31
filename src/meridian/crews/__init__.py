@@ -25,6 +25,7 @@ Designed and deliberately not built: `aus_submission_agent`, `title_agent`, a st
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from ..core.events import emit
@@ -48,6 +49,23 @@ from .underwrite.crew import UnderwriteCrew
 from .verify.crew import VerifyCrew
 
 __all__ = ["CrewJudgment", "METER"]
+
+SEVERITIES = ("info", "medium", "high", "critical")
+
+
+def _token(text: str) -> str:
+    """'Approved with conditions' and 'approved-with-conditions' are the same answer."""
+    return re.sub(r"[\s\-]+", "_", text.strip().lower())
+
+
+def _severity(text: str) -> str:
+    """The pass verdict is computed from this word, so it cannot be left as free text.
+
+    'High' did not equal 'high', which let a file with a high finding pass. A word that is
+    not on the scale counts as high: an unreadable finding needs a person, not a pass.
+    """
+    word = {"low": "info", "informational": "info"}.get(_token(text), _token(text))
+    return word if word in SEVERITIES else "high"
 
 
 class CrewJudgment:
@@ -279,6 +297,8 @@ class CrewJudgment:
     # -- 7 -------------------------------------------------------------
 
     def underwrite(self, st: LoanState, research: dict[str, Any]) -> dict[str, Any]:
+        from ..judgment import _classify_condition
+
         set_actor("underwriter_agent")
         out = UnderwriteCrew(self.llm).run_underwrite(
             {
@@ -299,7 +319,7 @@ class CrewJudgment:
             }
         )
         try:
-            decision = Decision(out.decision.strip().lower())
+            decision = Decision(_token(out.decision))
         except ValueError:
             st.errors.append(f"underwriter_agent returned an unrecognised decision: {out.decision!r}")
             decision = Decision.SUSPENDED
@@ -307,9 +327,15 @@ class CrewJudgment:
         conditions = []
         for c in out.conditions:
             try:
-                kind = ConditionType(c.kind.strip().lower())
+                kind = ConditionType(_token(c.kind))
             except ValueError:
-                kind = ConditionType.PTF
+                # Not a silent "prior to funding": that is the loosest reading of a
+                # condition that may have to clear before documents are drawn.
+                kind = _classify_condition(c.description)
+                st.errors.append(
+                    f"underwriter_agent returned an unrecognised condition type {c.kind!r}; "
+                    f"filed as {kind.value}"
+                )
             conditions.append(
                 Condition(kind=kind, description=c.description, citation=c.citation)
             )
@@ -386,51 +412,60 @@ class CrewJudgment:
                 "adverse_action_days": ADVERSE_ACTION_DAYS,
             }
         )
-        findings = [f.model_dump() for f in out.findings]
+        findings = [f.model_dump() | {"severity": _severity(f.severity)} for f in out.findings]
 
         # -- the deterministic floor, regardless of what the agent reported
+        def require(severity: str, kind: str, detail: str, section: str | None = None) -> None:
+            """Add a finding unless the agent already reported it at least as severely.
+
+            Matching on the topic alone let an agent's "info: no prohibited basis found"
+            stand in for the critical finding this check had just made.
+            """
+            if not any(
+                (section in f["detail"] if section else f["kind"] == kind)
+                and SEVERITIES.index(f["severity"]) >= SEVERITIES.index(severity)
+                for f in findings
+            ):
+                findings.append({"severity": severity, "kind": kind, "detail": detail})
+
         for c in st.citations:
-            if not c.verified and not any(c.section in f["detail"] for f in findings):
-                findings.append(
-                    {
-                        "severity": "high" if not c.exists else "medium",
-                        "kind": "citation_not_verified",
-                        "detail": f"{c.corpus}:{c.section} — {c.qc_note}",
-                    }
+            if not c.verified:
+                require(
+                    "medium" if c.exists else "high",
+                    "citation_not_verified",
+                    f"{c.corpus}:{c.section} — {c.qc_note}",
+                    section=c.section,
                 )
         hits = assert_no_prohibited_basis(
             [st.decision_rationale, *st.adverse_action_reasons, *(c.description for c in st.conditions)]
         )
-        if hits and not any(f["kind"] == "prohibited_basis" for f in findings):
-            findings.append(
-                {
-                    "severity": "critical",
-                    "kind": "prohibited_basis",
-                    "detail": f"prohibited-basis attribute(s) present: {', '.join(hits)} (ECOA/Reg B)",
-                }
+        if hits:
+            require(
+                "critical",
+                "prohibited_basis",
+                f"prohibited-basis attribute(s) present: {', '.join(hits)} (ECOA/Reg B)",
             )
         if st.decision == Decision.DENIED:
-            if not st.adverse_action_reasons and not any(
-                f["kind"] == "adverse_action_missing_reasons" for f in findings
-            ):
-                findings.append(
-                    {
-                        "severity": "critical",
-                        "kind": "adverse_action_missing_reasons",
-                        "detail": "a denied file must state the specific principal reasons relied upon",
-                    }
+            if not st.adverse_action_reasons:
+                require(
+                    "critical",
+                    "adverse_action_missing_reasons",
+                    "a denied file must state the specific principal reasons relied upon",
                 )
-            if not any(f["kind"] == "adverse_action_due" for f in findings):
-                findings.append(
-                    {
-                        "severity": "info",
-                        "kind": "adverse_action_due",
-                        "detail": (
-                            f"adverse action notice due within {ADVERSE_ACTION_DAYS} days under "
-                            "ECOA/Reg B (overlays:OV-AA-01)"
-                        ),
-                    }
-                )
+            require(
+                "info",
+                "adverse_action_due",
+                f"adverse action notice due within {ADVERSE_ACTION_DAYS} days under "
+                "ECOA/Reg B (overlays:OV-AA-01)",
+            )
+        if not out.passed and not any(f["severity"] in ("critical", "high") for f in findings):
+            findings.append(
+                {
+                    "severity": "high",
+                    "kind": "review_not_passed",
+                    "detail": "the QC agent did not pass this file but reported no high finding",
+                }
+            )
 
         total = len(st.citations)
         ok = sum(1 for c in st.citations if c.verified)

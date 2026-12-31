@@ -244,6 +244,28 @@ def _normalize(text: str) -> str:
     return out
 
 
+_ONES = (
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+    "fifteen sixteen seventeen eighteen nineteen"
+).split()
+_TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
+
+
+def _numbers(text: str) -> set[str]:
+    """Every number in the text, whether written as digits or as words up to 99.
+
+    Compared as whole numbers. A substring test accepted "9 percent" against a section that
+    says "95 percent", and "ninety" against "ninety-five".
+    """
+    text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text.lower())
+    found = {f"{float(n):g}" for n in re.findall(r"\d+(?:\.\d+)?", text)}
+    for tens, ones in re.findall(rf"\b({'|'.join(_TENS)})(?:-({'|'.join(_ONES[1:10])}))?\b", text):
+        found.add(str(20 + 10 * _TENS.index(tens) + (_ONES.index(ones) if ones else 0)))
+    for ones in re.findall(rf"(?<![a-z]-)\b({'|'.join(_ONES)})\b", text):
+        found.add(str(_ONES.index(ones)))
+    return found
+
+
 def verify_citation(
     corpus: str, section: str, claim: str, store: GuidelineStore | None = None
 ) -> dict[str, Any]:
@@ -285,17 +307,12 @@ def verify_citation(
     # thresholds. Left in, a claim like "no OV-VA-01 disqualifier is present" reads as
     # asserting the number 01 and fails against a section that never mentions it.
     claim_for_numbers = re.sub(r"\b(?:fannie|fha|overlays)?:?\s?[A-Z]{1,3}[\dA-Z]*(?:[.-][\dA-Z]+)+\b", " ", claim, flags=re.I)
-    claim_numbers = set(re.findall(r"\d+(?:\.\d+)?", claim_for_numbers.lower()))
-    text_numbers = set(re.findall(r"\d+(?:\.\d+)?", text))
-    unmatched = {n for n in claim_numbers if n not in text_numbers}
+    # Digits only on the claim side: "one of the borrowers" is not a threshold.
+    claim_numbers = {f"{float(n):g}" for n in re.findall(
+        r"\d+(?:\.\d+)?", re.sub(r"(?<=\d),(?=\d{3}\b)", "", claim_for_numbers)
+    )}
     # Spelled-out thresholds are common in guideline prose ("45 percent" vs "forty-five").
-    words = {
-        "80": "eighty", "85": "eighty-five", "90": "ninety", "95": "ninety-five",
-        "97": "ninety-seven", "43": "forty-three", "45": "forty-five", "50": "fifty",
-        "31": "thirty-one", "36": "thirty-six", "660": "660", "700": "700", "720": "720",
-        "2": "two", "3": "three", "6": "six", "30": "thirty",
-    }
-    unmatched = {n for n in unmatched if words.get(n, n) not in text}
+    unmatched = claim_numbers - _numbers(text)
 
     supports = overlap >= 0.35 and not unmatched
     note_bits = []

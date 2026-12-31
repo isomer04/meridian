@@ -7,8 +7,8 @@ consumer has received the Loan Estimate and indicated **intent to proceed**. The
 one exception, **§(e)(2)(i)(B)**: a bona fide credit report fee.
 
 ```python
-@requires_state(intent_to_proceed=True)     # order_appraisal — $600, gated
-# pull_credit                               — NOT gated; §(e)(2)(i)(B) exception
+@requires_state(intent_to_proceed=True, le_delivered=True)   # order_appraisal — $600, gated
+# pull_credit                                                — NOT gated; §(e)(2)(i)(B) exception
 ```
 
 The $600 order is **mechanically impossible** until the precondition is in state, and the

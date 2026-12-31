@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from threading import Event as ThreadEvent
+from threading import Thread
 
 import pytest
 
@@ -29,7 +30,8 @@ def _update(status: str = "running") -> RunUpdate:
 
 def _wait_for_terminal(coordinator: RunCoordinator, run_id: str) -> None:
     deadline = time.monotonic() + 2
-    while not coordinator.is_terminal(run_id):
+    # The run is terminal a moment before its slot is free for the next one.
+    while not coordinator.is_terminal(run_id) or coordinator.active_run_id == run_id:
         assert time.monotonic() < deadline
         time.sleep(0.01)
 
@@ -131,6 +133,7 @@ def test_terminal_callback_runs_after_terminal_state_releases_the_run_lock(monke
     coordinator = RunCoordinator()
     run = coordinator.start(RunRequest(scenario_id=1))
     lock_available = ThreadEvent()
+    persisted = ThreadEvent()
 
     def persist(terminal):
         assert terminal.run_id == run.run_id
@@ -144,10 +147,15 @@ def test_terminal_callback_runs_after_terminal_state_releases_the_run_lock(monke
         worker.start()
         assert lock_available.wait(1)
         worker.join()
+        persisted.set()
 
     run.on_terminal = persist
     release.set()
     _wait_for_terminal(coordinator, run.run_id)
+    # The coordinator catches whatever the callback raises, so a failed assert in there has
+    # to be looked for here. This test passed for a while on a NameError.
+    assert persisted.wait(2)
+    assert run.terminal_persistence_error is None
 
 
 def test_replay_cursor_does_not_duplicate_events(monkeypatch):

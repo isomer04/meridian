@@ -89,11 +89,14 @@ def test_denial_pauses_for_named_approval_then_resumes(db):
     assert resumed.result.decision == Decision.DENIED
     assert resumed.result.expected_matches is True
     assert any(item.citation == "overlays:OV-LTV-03" for item in resumed.result.overlays)
-    assert [item.step for item in resumed.result.compensation[:2]] == [
+    # The whole list, not the first two: a resumed run used to unwind every step twice.
+    assert [item.step for item in resumed.result.compensation] == [
         "lock_rate",
         "order_appraisal",
+        "submit_to_aus",
+        "pull_credit",
     ]
-    assert any(notice.kind == "adverse_action" for notice in resumed.result.notices)
+    assert [notice.kind for notice in resumed.result.notices] == ["adverse_action"]
 
 
 def test_duplicate_submission_records_idempotency_evidence(db):

@@ -63,8 +63,7 @@ Open `http://localhost:3000`. The frontend reads `NEXT_PUBLIC_MERIDIAN_API_ORIGI
 `MERIDIAN_API_ORIGIN` (defaults to same-origin, i.e. a same-origin proxy in production) to
 reach the API; CORS on the API side is restricted to `http://localhost:3000` unless
 `MERIDIAN_CORS_ORIGINS` overrides it. See [Development](docs/development.md) for build/test
-commands and [the frontend plan](docs/plan/nextjs-frontend/README.md) for the full migration
-history.
+commands.
 
 To start both processes from one terminal instead, run:
 
@@ -98,46 +97,35 @@ The production system has **three LLM judgment agents**. The retained **1 + 4 + 
 available only with `--roster demo`; it demonstrates conditional tool menus and handoffs without
 changing the deterministic control plane.
 
-```text
-                  +-------------------------------------------+
-                  | OriginationFlow (CrewAI Flow)             |
-                  | deterministic: @start/@listen/@router     |
-                  | branches only over typed state             |
-                  +--------------------+----------------------+
-                                       |
-                   +-------------------+-------------------+
-                   |                                       |
-                   v                                       v
-    +-------------------------------+       +--------------------------------+
-    | Production roster             |       | Demo roster (--roster demo)    |
-    | 3 judgment agents             |       | 8 agents: 1 Intake, 4 Verify,  |
-    | collateral, underwriter, QC   |       | 2 Underwrite, 1 Governance     |
-    +-------------------------------+       +--------------------------------+
-                   |                                       |
-                   +-------------------+-------------------+
-                                       |
-                                       v
-    +-------------------------------------------------------------------+
-    | Deterministic calculations and external-effect boundary           |
-    | tools.py: trace/count/classify calls                              |
-    | core/saga.py + core/idempotency.py + core/policy.py: controls     |
-    +--------------------------+----------------------------------------+
-                               |                         |
-                               v                         v
-              +--------------------------+  +-------------------------------+
-              | External services        |  | Local judgment support         |
-              | credit, DU, AMC, pricing,|  | calculators and guideline RAG  |
-              | VOE/VOD                  |  | (the LLM is not a vendor)      |
-              +--------------------------+  +-------------------------------+
-                               |
-                               v
-              +--------------------------------------------------+
-              | meridian.db (SQLite WAL): authoritative state   |
-              | loan_state, saga_log, idempotency, approvals,    |
-              | notices, events, and intake-run records          |
-              +--------------------------------------------------+
+```mermaid
+flowchart TD
+    UI["Next.js dashboard"] --> API["FastAPI adapter"]
+    API --> INTAKE["PDF intake<br/>text or OCR, redaction, human review"]
+    API --> SERVICE["Dashboard service<br/>one loan run at a time"]
+    INTAKE -->|"confirmed case"| SERVICE
+    CLI["run_cli.py"] --> FLOW
+    EVALS["evals/ golden set<br/>separate database per case"] --> FLOW
+    SERVICE --> FLOW["OriginationFlow (CrewAI Flow)<br/>branches only on typed state"]
 
-    evals/ golden set --> isolated per-case databases --> five headline measures + diagnostics
+    FLOW <-->|"judgment"| SEAM{"Judgment interface"}
+    SEAM --> STUB["Rule-based stub<br/>no API key"]
+    SEAM --> PROD["Production roster<br/>3 agents: collateral, underwriter, QC"]
+    SEAM --> DEMO["Demo roster<br/>8 agents"]
+
+    FLOW <-->|"pause and resume"| GATES["Human gates G1 to G4"]
+    FLOW --> SAGA["Saga and idempotency keys<br/>credit, DU, appraisal, rate lock"]
+    SAGA --> GATEWAY["Tool gateway (tools.py)<br/>records and classifies calls"]
+    FLOW --> GATEWAY
+    STUB --> GATEWAY
+    PROD --> GATEWAY
+    DEMO --> GATEWAY
+
+    GATEWAY --> VENDORS["Simulated vendors<br/>credit, DU, AMC, pricing, VOE/VOD<br/>Reg Z check on the appraisal fee"]
+    GATEWAY --> LOCAL["Calculators and guideline RAG"]
+
+    FLOW --> DB[("meridian.db<br/>SQLite WAL")]
+    SAGA --> DB
+    GATES --> DB
 ```
 
 The Flow controls sequence; agents provide bounded judgment. External effects are routed through

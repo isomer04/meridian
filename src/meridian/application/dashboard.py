@@ -8,6 +8,7 @@ from threading import Lock
 from typing import Any
 
 from meridian.core import db as db_mod
+from meridian.core.db import AUTO_APPROVER
 from meridian.core.errors import ApprovalRequired
 from meridian.core.events import BUS, Event
 from meridian.core.replay import resolve_mode
@@ -56,6 +57,9 @@ def approval(loan_id: str, gate: str) -> ApprovalItem | None:
 
 
 def decide_approval(request: ApprovalDecisionRequest) -> None:
+    if request.approver.strip().upper() == AUTO_APPROVER:
+        # The record uses this name to tell a bypassed gate from one a person decided.
+        raise ValueError(f"{AUTO_APPROVER} is reserved and cannot be used as a person's name")
     db_mod.get_db().record_approval(
         request.loan_id.strip(),
         request.gate.strip().upper(),

@@ -8,10 +8,10 @@ from pathlib import Path
 from typing import Any
 
 import anyio
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
 from fastapi.responses import Response
 
-from meridian.api.dependencies import get_run_coordinator
+from meridian.api.dependencies import get_run_coordinator, require_auto_approve_allowed
 from meridian.api.models import ErrorEnvelope, IntakeConfirmationBody, IntakeRunRequest, StartRunResponse
 from meridian.application.document_intake import (
     MAX_FILE_BYTES, MAX_PACKAGE_BYTES, IntakeConflictError, IntakeError, confirm_draft,
@@ -27,6 +27,7 @@ _UPLOAD_CHUNK_BYTES = 1024 * 1024
 _INTAKE_WORKERS = anyio.CapacityLimiter(2)
 _INTAKE_ERRORS = {422: {"model": ErrorEnvelope, "description": "Invalid document intake"}}
 _NOT_FOUND = {404: {"model": ErrorEnvelope, "description": "Intake or run not found"}}
+_FORBIDDEN = {403: {"model": ErrorEnvelope, "description": "Auto-approval is not allowed"}}
 _CONFLICT = {409: {"model": ErrorEnvelope, "description": "Intake or run state conflict"}}
 
 
@@ -113,13 +114,16 @@ def _scenario_for_draft(draft: dict[str, Any]) -> dict[str, Any]:
 
 @router.post(
     "/intakes/{intake_id}/runs", response_model=StartRunResponse,
-    status_code=status.HTTP_202_ACCEPTED, responses=_NOT_FOUND | _CONFLICT | _INTAKE_ERRORS,
+    status_code=status.HTTP_202_ACCEPTED,
+    responses=_FORBIDDEN | _NOT_FOUND | _CONFLICT | _INTAKE_ERRORS,
 )
 def start_intake_run(
     intake_id: str,
     body: IntakeRunRequest,
+    http_request: Request,
     coordinator: RunCoordinator = Depends(get_run_coordinator),
 ) -> StartRunResponse:
+    require_auto_approve_allowed(body.auto_approve, http_request)
     try:
         draft = get_draft(intake_id)
         scenario = _scenario_for_draft(draft)
@@ -177,12 +181,21 @@ def download_decision_package(
             run = coordinator.snapshot(run_id)
         except KeyError as exc:
             raise _error(status.HTTP_404_NOT_FOUND, "Run was not found.") from exc
-        if run.terminal_persistence_error is not None:
-            raise _error(
-                status.HTTP_409_CONFLICT,
-                "The completed run could not be persisted; its decision package is unavailable.",
-            )
-        raise _error(status.HTTP_409_CONFLICT, "A decision package is available only after a completed run.")
+        with run.condition:
+            if run.terminal_persistence_error is not None:
+                raise _error(
+                    status.HTTP_409_CONFLICT,
+                    "The completed run could not be persisted; its decision package is unavailable.",
+                )
+            # A demo scenario has no uploaded documents and no stored record. An uploaded
+            # case (`on_terminal` set) must wait for its record, which holds the digests.
+            if run.status != "completed" or run.result is None or run.on_terminal is not None:
+                raise _error(
+                    status.HTTP_409_CONFLICT,
+                    "A decision package is available only after a completed run.",
+                )
+            result = run.result.model_dump(mode="json") | {"terminal_at": run.terminal_at}
+        return _package_response(result, [])
     package_data = record["result"] | {"terminal_at": record["terminal_at"]}
     source_document_digests = record["source_document_digests"]
     if source_document_digests is None:
@@ -194,6 +207,10 @@ def download_decision_package(
                 "The completed run's source document provenance is unavailable.",
             ) from exc
         source_document_digests = [document["sha256"] for document in legacy_draft["documents"]]
-    content = decision_package_pdf(package_data, source_document_digests)
-    filename = f"{record['result']['loan_id']}-decision-package.pdf"
+    return _package_response(package_data, source_document_digests)
+
+
+def _package_response(package_data: dict[str, Any], source_digests: list[str]) -> Response:
+    content = decision_package_pdf(package_data, source_digests)
+    filename = f"{package_data['loan_id']}-decision-package.pdf"
     return Response(content, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{Path(filename).name}"'})

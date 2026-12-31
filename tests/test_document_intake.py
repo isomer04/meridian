@@ -241,3 +241,145 @@ def test_concurrent_key_initialization_returns_one_complete_key(tmp_path, monkey
     assert len(set(keys)) == 1
     assert len(keys[0]) == 32
     assert document_intake._decode_key((tmp_path / ".document-key").read_text()) == keys[0]
+
+
+def pdf_with(*lines: str) -> bytes:
+    output = BytesIO()
+    page = canvas.Canvas(output)
+    for index, line in enumerate(lines):
+        page.drawString(72, 740 - index * 24, line)
+    page.save()
+    return output.getvalue()
+
+
+@pytest.mark.parametrize("number", ["900-12-3456", "900 12 3456", "900123456"])
+def test_an_ssn_on_the_same_line_as_another_field_is_redacted(tmp_path, monkeypatch, number):
+    monkeypatch.setenv("MERIDIAN_DOCUMENT_DIR", str(tmp_path))
+    content = pdf_with(f"Borrower Name: Alex Morgan   SSN: {number}", "Loan Amount: $400,000")
+
+    draft = document_intake.create_draft([("application.pdf", content)])
+
+    assert number not in str(draft)
+    assert draft["proposed_fields"]["borrower.name"]["value"].startswith("Alex Morgan")
+    assert draft["proposed_fields"]["borrower.ssn_on_file"]["value"] is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "SSN900-12-3456",
+        "SSN: 900-123456",
+        "SSN: 900-12 3456",
+        "SSN: 900 - 12 - 3456",
+        "SSN: 900\u201312\u20133456",
+        "SSN: 900.12.3456",
+        "SSN No. 900123456",
+        "SS# 900123456",
+        "Social Security: 900123456",
+        "900123456",
+    ],
+)
+@pytest.mark.parametrize("label", ["Borrower Name", "Property Address"])
+def test_an_ssn_is_redacted_however_it_is_written(label, text):
+    if label == "Property Address" and text == "900123456":
+        pytest.skip("nine bare digits in an address can be a ZIP+4")
+    page = {"page": 1, "method": "ocr", "text": f"{label}: Alex Morgan {text}"}
+    document = {"document_id": "d", "filename": "a.pdf", "pages": [page]}
+
+    shown = str(document_intake._proposals([document]))
+
+    assert "3456" not in shown
+    assert "Alex Morgan" in shown
+
+
+def test_redaction_leaves_a_zip_plus_four_alone(tmp_path, monkeypatch):
+    monkeypatch.setenv("MERIDIAN_DOCUMENT_DIR", str(tmp_path))
+    content = pdf_with("Property Address: 1420 Alder St, Boise, ID 83702-1234")
+
+    draft = document_intake.create_draft([("application.pdf", content)])
+
+    assert draft["proposed_fields"]["property.address"]["value"].endswith("83702-1234")
+
+
+def test_dotted_leaders_and_stray_punctuation_do_not_break_the_upload(tmp_path, monkeypatch):
+    monkeypatch.setenv("MERIDIAN_DOCUMENT_DIR", str(tmp_path))
+    content = pdf_with(
+        "Borrower Name: Alex Morgan",
+        "Interest Rate ............ 6.5%",
+        "Loan Amount: ....... $400,000",
+        "Purchase Price: , see addendum",
+    )
+
+    proposed = document_intake.create_draft([("application.pdf", content)])["proposed_fields"]
+
+    assert proposed["loan.note_rate"]["value"] == 6.5
+    assert proposed["loan.loan_amount"]["value"] == 400_000
+    assert "loan.purchase_price" not in proposed
+
+
+def test_an_oversized_page_is_scaled_down_before_ocr(tmp_path, monkeypatch):
+    monkeypatch.setenv("MERIDIAN_DOCUMENT_DIR", str(tmp_path))
+    monkeypatch.setattr(document_intake, "ocr_available", lambda: True)
+    monkeypatch.setattr(document_intake, "MAX_OCR_PIXELS", 250_000)
+    seen = []
+    monkeypatch.setattr(
+        document_intake.pytesseract,
+        "image_to_string",
+        lambda image, **_kwargs: seen.append(image.size) or "",
+    )
+    pdf = fitz.open()
+    pdf.new_page(width=2000, height=2000)
+
+    document_intake.create_draft([("poster.pdf", pdf.tobytes())])
+
+    [(width, height)] = seen
+    assert width * height <= 260_000
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        ("property.occupancy", "investment_property"),
+        ("borrower.reserves_months", "plenty"),
+        ("borrower.employment_type", "retired"),
+        ("loan.monthly_hoa", -50),
+        ("le_delivered", "not yet"),
+    ],
+)
+def test_confirmation_rejects_values_the_flow_would_misread(tmp_path, monkeypatch, path, value):
+    monkeypatch.setenv("MERIDIAN_DOCUMENT_DIR", str(tmp_path))
+    draft = document_intake.create_draft([("application.pdf", labeled_pdf())])
+    case = {
+        "borrower": {"name": "Alex Morgan", "base_annual": 132000},
+        "property": {"address": "1420 Alder St", "estimated_value": 500000},
+        "loan": {"loan_amount": 400000},
+    }
+    target = case
+    *parents, last = path.split(".")
+    for key in parents:
+        target = target[key]
+    target[last] = value
+
+    with pytest.raises(document_intake.IntakeError, match=last):
+        document_intake.confirm_draft(draft["intake_id"], case, "Reviewer", draft["revision"])
+
+
+def test_the_text_false_does_not_open_the_fee_gate(tmp_path, monkeypatch):
+    """`bool("false")` is True, and that value reached the Reg Z gate."""
+    monkeypatch.setenv("MERIDIAN_DOCUMENT_DIR", str(tmp_path))
+    draft = document_intake.create_draft([("application.pdf", labeled_pdf())])
+    case = {
+        "borrower": {"name": "Alex Morgan", "ssn_on_file": "false", "base_annual": 132000},
+        "property": {"address": "1420 Alder St", "estimated_value": 500000},
+        "loan": {"loan_amount": 400000},
+        "le_delivered": "false",
+        "intent_to_proceed": "false",
+    }
+
+    confirmed = document_intake.confirm_draft(
+        draft["intake_id"], case, "Reviewer", draft["revision"]
+    )["confirmed_case"]
+
+    assert confirmed["le_delivered"] is False
+    assert confirmed["intent_to_proceed"] is False
+    assert confirmed["borrower"]["ssn_on_file"] is False
