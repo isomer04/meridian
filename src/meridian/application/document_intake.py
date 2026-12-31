@@ -217,9 +217,18 @@ class PageText:
 # The value after a label, past any dotted leader ("Loan Amount ....... $400,000"). It has
 # to start with a digit: a lone "," or "..." used to match and then fail as a number.
 _AMOUNT = r"\s*[:\-$. ]+(\d[\d,]*(?:\.\d{1,2})?)"
-_SSN = re.compile(
-    r"\b\d{3}([- ])\d{2}\1\d{4}\b|(?:(?<=ssn)|(?<=security number))\W*\d{9}\b", re.IGNORECASE
+# Scans and forms split the nine digits with dashes of any kind, dots or spaces.
+_SEPARATOR = r"[ \t.\u2010-\u2015\u2212-]{0,3}"
+_SSN_LABEL = r"(?:ssn|ss\s*#|ss\s+no|social\s+security|tax(?:payer)?\s+id|i?tin\b)"
+_LABELED_SSN = re.compile(
+    rf"({_SSN_LABEL}[^\d\n]{{0,30}})\d{{3}}{_SEPARATOR}\d{{2}}{_SEPARATOR}\d{{4}}(?!\d)", re.IGNORECASE
 )
+_SPLIT_SSN = re.compile(
+    rf"(?<!\d)\d{{3}}(?=\D){_SEPARATOR}\d{{2}}(?=\D){_SEPARATOR}\d{{4}}(?!\d)"
+)
+_NINE_DIGITS = re.compile(r"(?<!\d)\d{9}(?!\d)")
+# Nine digits together are never part of these. In an address they can be a ZIP+4.
+_NO_LONG_NUMBERS = {"borrower.name", "borrower.employer"}
 
 FIELD_RULES: dict[str, tuple[str, ...]] = {
     "borrower.name": (r"(?:borrower\s+name|name)\s*[:\-]\s*([^\n]+)",),
@@ -282,9 +291,11 @@ def _extract_pages(content: bytes) -> tuple[list[PageText], list[str]]:
     return pages, warnings
 
 
-def _redact(text: str) -> str:
+def _redact(text: str, field: str = "") -> str:
     """Remove an SSN that shares a line with another field."""
-    return _SSN.sub(" [REDACTED]", text)
+    text = _LABELED_SSN.sub(r"\1 [REDACTED]", text)
+    text = _SPLIT_SSN.sub(" [REDACTED]", text)
+    return _NINE_DIGITS.sub(" [REDACTED]", text) if field in _NO_LONG_NUMBERS else text
 
 
 def _proposals(documents: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -298,7 +309,7 @@ def _proposals(documents: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
                     match = re.search(pattern, page["text"], re.IGNORECASE)
                     if not match:
                         continue
-                    raw = _redact(match.group(1)).strip()
+                    raw = _redact(match.group(1), field).strip()
                     value: str | float = raw
                     if field == "borrower.ssn_on_file":
                         value = True
@@ -313,7 +324,7 @@ def _proposals(documents: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
                         "document_id": document["document_id"],
                         "filename": document["filename"],
                         "page": page["page"],
-                        "source_text": "SSN: [REDACTED]" if field == "borrower.ssn_on_file" else _redact(match.group(0))[:240],
+                        "source_text": "SSN: [REDACTED]" if field == "borrower.ssn_on_file" else _redact(match.group(0), field)[:240],
                         "method": f"labeled_fields_v1:{page['method']}",
                     }
                     break

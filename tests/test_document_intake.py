@@ -264,6 +264,34 @@ def test_an_ssn_on_the_same_line_as_another_field_is_redacted(tmp_path, monkeypa
     assert draft["proposed_fields"]["borrower.ssn_on_file"]["value"] is True
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "SSN900-12-3456",
+        "SSN: 900-123456",
+        "SSN: 900-12 3456",
+        "SSN: 900 - 12 - 3456",
+        "SSN: 900\u201312\u20133456",
+        "SSN: 900.12.3456",
+        "SSN No. 900123456",
+        "SS# 900123456",
+        "Social Security: 900123456",
+        "900123456",
+    ],
+)
+@pytest.mark.parametrize("label", ["Borrower Name", "Property Address"])
+def test_an_ssn_is_redacted_however_it_is_written(label, text):
+    if label == "Property Address" and text == "900123456":
+        pytest.skip("nine bare digits in an address can be a ZIP+4")
+    page = {"page": 1, "method": "ocr", "text": f"{label}: Alex Morgan {text}"}
+    document = {"document_id": "d", "filename": "a.pdf", "pages": [page]}
+
+    shown = str(document_intake._proposals([document]))
+
+    assert "3456" not in shown
+    assert "Alex Morgan" in shown
+
+
 def test_redaction_leaves_a_zip_plus_four_alone(tmp_path, monkeypatch):
     monkeypatch.setenv("MERIDIAN_DOCUMENT_DIR", str(tmp_path))
     content = pdf_with("Property Address: 1420 Alder St, Boise, ID 83702-1234")
