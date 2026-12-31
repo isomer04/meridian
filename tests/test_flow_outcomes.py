@@ -14,10 +14,12 @@ from typing import Any
 import pytest
 
 from meridian.core import db as db_mod
-from meridian.core.errors import ApprovalRequired, MeridianError, PolicyViolation
+from meridian.core.errors import ApprovalRequired, MeridianError, PolicyViolation, ProcessKilled
+from meridian.core.idempotency import make_key, record
+from meridian.core.saga import Saga
 from meridian.flow import OriginationFlow
 from meridian.judgment import StubJudgment
-from meridian.models import Decision
+from meridian.models import ConditionType, Decision
 from meridian.vendors import fixtures
 
 
@@ -209,6 +211,48 @@ def test_the_notice_clock_starts_when_the_application_was_complete(db):
     assert state.le_due_on == state.le_deadline(applied_on)
 
 
+def test_a_partial_resume_does_not_change_the_unwind_order(db):
+    """Replaying the credit pull used to move it to the end of the rebuilt list."""
+    loan = seed(3, "RESUME-ORDER")
+    pause_and_approve_denial(db, loan)
+    stopped = OriginationFlow(loan, StubJudgment(), stop_after="pull_credit")
+    with pytest.raises(ProcessKilled):
+        stopped.kickoff()
+
+    state = run(loan, auto_approve=False).state
+
+    assert [r["step"] for r in state.saga_report] == [
+        "lock_rate",
+        "order_appraisal",
+        "submit_to_aus",
+        "pull_credit",
+    ]
+
+
+def save_outage_as_answer(db, loan: str, step: str) -> None:
+    """What the version before the outage fix left in the database."""
+    text = "VENDOR ERROR: [vendor] timeout. You may retry."
+    record(db, make_key(loan, step, 0), loan, step, 0, {"value": text})
+
+
+def test_a_credit_outage_saved_by_an_older_version_is_in_doubt(db):
+    loan = seed(1, "OLD-CREDIT")
+    save_outage_as_answer(db, loan, "pull_credit")
+
+    flow = run_until_suspended(loan)
+
+    assert "IN DOUBT" in flow.state.errors[-1]
+    assert db.load_loan_state(loan)["status"] == "credit_failed"
+
+
+def test_an_aus_outage_saved_by_an_older_version_is_submitted_again(db):
+    loan = seed(1, "OLD-DU")
+    save_outage_as_answer(db, loan, "submit_to_aus")
+
+    assert run(loan).state.decision == Decision.APPROVED
+    assert db.vendor_call_count("du", "submit", loan) == 1
+
+
 # -- what a judgment may not decide ----------------------------------------
 
 
@@ -314,6 +358,118 @@ def test_a_model_cannot_avoid_the_exception_gate_by_not_mentioning_it(db):
 
     with pytest.raises(ApprovalRequired, match="G2"):
         run(loan, Override(underwrite=APPROVE), auto_approve=False)
+
+
+def test_another_exception_does_not_hide_the_real_one_at_the_gate(db):
+    other = {
+        "dimension": "reserves",
+        "agency": "agency",
+        "overlay": "2 months",
+        "actual": "1",
+        "citation": "overlays:OV-RES-01",
+        "exception_granted": True,
+    }
+    loan = seed(2, "OTHER-EXCEPTION")
+
+    with pytest.raises(ApprovalRequired, match="G2"):
+        run(loan, Override(underwrite=APPROVE | {"overlay_conflicts": [other]}), auto_approve=False)
+
+    shown = db.approval(loan, "G2")["artifact"]["conflicts"]
+    assert [c["dimension"] for c in shown] == ["reserves", "dti"]
+
+
+def test_a_model_cannot_drop_a_required_prior_to_docs_condition(db):
+    loan = seed(2, "NO-CONDITIONS")
+
+    state = run(loan, Override(underwrite=APPROVE | {"conditions": []})).state
+
+    required = [
+        c.description
+        for c in StubJudgment().evaluate_overlays(state)["conditions"]
+        if c.kind == ConditionType.PTD
+    ]
+    assert required
+    assert [c.description for c in state.conditions] == required
+    assert state.decision == Decision.APPROVED_WITH_CONDITIONS
+
+
+WANTS_APPRAISAL = {"exercise": False, "rationale": "The value needs support."}
+
+
+def test_a_resumed_run_cannot_drop_an_appraisal_that_came_back_low(db):
+    loan = seed(1, "CHANGED-MIND", {"vendor_fixtures.amc": {"appraised_value": 200_000}})
+    with pytest.raises(ApprovalRequired, match="G3"):
+        run(loan, Override(collateral=WANTS_APPRAISAL), auto_approve=False)
+    approve(db, loan, "G3")
+    with pytest.raises(ApprovalRequired, match="G1"):
+        run(loan, Override(collateral=WANTS_APPRAISAL), auto_approve=False)
+
+    with pytest.raises(ApprovalRequired, match="G1"):
+        run(loan, Override(collateral={"exercise": True}), auto_approve=False)
+    approve(db, loan, "G1")
+    state = run(loan, Override(collateral={"exercise": True}), auto_approve=False).state
+
+    assert state.decision == Decision.DENIED
+    assert state.ltv["value_basis"] == 200_000
+    assert [a["gate"] for a in state.approvals] == ["G3", "G1"]
+    assert db.vendor_call_count("amc", "order", loan) == 1
+
+
+def test_an_inspected_appraisal_is_never_rebuilt_as_refundable(db):
+    loan = seed(3, "INSPECTED")
+    with pytest.raises(ApprovalRequired):
+        run(loan, auto_approve=False)
+
+    [order] = [r for r in Saga(loan, db).restore() if r.name == "order_appraisal"]
+
+    assert order.result["inspection_complete"] is True
+
+
+def test_a_denied_and_unwound_loan_is_not_approved_by_a_rerun(db):
+    declined = Override(
+        underwrite={
+            "decision": Decision.DENIED,
+            "rationale": "Income is not stable enough.",
+            "adverse_action_reasons": ["income is not stable enough"],
+        }
+    )
+    loan = seed(1, "UNWOUND")
+    run(loan, declined)
+
+    state = run(loan).state
+
+    assert state.decision == Decision.SUSPENDED
+    assert "already denied" in state.decision_rationale
+
+
+class FailsQC(StubJudgment):
+    def qc_review(self, st):
+        finding = {"severity": "high", "kind": "citation_not_verified", "detail": "bad citation"}
+        return super().qc_review(st) | {"passed": False, "findings": [finding]}
+
+
+@pytest.mark.parametrize(
+    ("scenario", "judgment", "gate", "status"),
+    [
+        (1, FailsQC(), "G4", "qc_blocked"),
+        (3, FailsQC(), "G4", "qc_blocked"),
+        (3, StubJudgment(), "G1", "denial_approval_rejected"),
+    ],
+)
+def test_a_decision_a_person_refused_does_not_stay_on_the_record(
+    db, scenario, judgment, gate, status
+):
+    loan = seed(scenario, "REFUSED-DECISION")
+    with pytest.raises(ApprovalRequired, match=gate):
+        run(loan, judgment, auto_approve=False)
+    approve(db, loan, gate, "rejected")
+
+    state = run(loan, judgment, auto_approve=False).state
+
+    assert db.load_loan_state(loan)["status"] == status
+    assert state.decision == Decision.SUSPENDED
+    assert f"at gate {gate}" in state.decision_rationale
+    assert notices(db, loan) == []
 
 
 def test_a_model_may_still_decline_a_file_the_rules_would_pass(db):

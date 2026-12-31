@@ -43,7 +43,15 @@ from .core.events import emit
 from .core.policy import PolicyContext
 from .core.saga import Saga, SagaStep
 from .judgment import Judgment, StubJudgment, timed, value_acceptance_blockers
-from .models import ADVERSE_ACTION_DAYS, Citation, Decision, IncomeType, LoanState
+from .models import (
+    ADVERSE_ACTION_DAYS,
+    Citation,
+    Condition,
+    ConditionType,
+    Decision,
+    IncomeType,
+    LoanState,
+)
 
 # A mixed file has business returns in it, so it asks the self-employed questions too.
 SELF_EMPLOYED_TYPES = (IncomeType.SELF_EMPLOYED, IncomeType.MIXED)
@@ -550,6 +558,14 @@ class OriginationFlow(Flow[LoanState]):
                 "skip it was not applied."
             )
             self._record_override("value_acceptance_not_allowed", st.collateral_rationale)
+        if st.value_acceptance_exercised and self.saga.holds("order_appraisal"):
+            # A resumed run asks the judgment again. An appraisal that was already ordered
+            # has to be used, or a low value could be dropped by changing the answer.
+            st.value_acceptance_exercised = False
+            st.collateral_rationale = (
+                "Full appraisal required: it was already ordered on an earlier run of this file."
+            )
+            self._record_override("appraisal_already_ordered", st.collateral_rationale)
         for corpus, section, claim in decision.get("citations", []):
             st.citations.append(
                 Citation(
@@ -586,7 +602,12 @@ class OriginationFlow(Flow[LoanState]):
     def order_and_receive_appraisal(self) -> str:
         """$600. Gated. Compensatable, but only partly."""
         st = self.state
-        if st.value_acceptance_offered:
+        earlier = self.db.approval(self.loan_id, "G3")
+        if self.saga.holds("order_appraisal"):
+            # G3 decides whether to spend the $600. It is spent, so there is nothing to ask.
+            if earlier and earlier["status"] == "approved":
+                st.approvals.append(earlier)
+        elif st.value_acceptance_offered:
             gate_decision = self._require_approval(
                 "G3",
                 {
@@ -616,6 +637,7 @@ class OriginationFlow(Flow[LoanState]):
         # The appraiser has been out, so the $600 is now unrecoverable. Recorded on the
         # order the saga holds, so compensation reports the truth rather than a refund.
         order["inspection_complete"] = True
+        self.saga.amend("order_appraisal", order)
         st.appraisal = report
 
         # Re-run LTV against the appraised value. Deterministic, and this is where
@@ -703,6 +725,15 @@ class OriginationFlow(Flow[LoanState]):
         """
         if uw["decision"] not in APPROVALS:
             return uw
+        if self.saga.unwound():
+            # The lock was released and the borrower was told no. Approving now would rest on
+            # steps that no longer stand.
+            rationale = (
+                "SUSPENDED. This loan was already denied and its steps were undone, so a rerun "
+                "cannot approve it. It needs a new attempt."
+            )
+            self._record_override("already_unwound", rationale)
+            return uw | {"decision": Decision.SUSPENDED, "rationale": rationale}
         rules = StubJudgment().evaluate_overlays(self.state)
         if rules["decision"] not in APPROVALS:
             rationale = (
@@ -711,8 +742,18 @@ class OriginationFlow(Flow[LoanState]):
             )
             self._record_override("approval_not_allowed", rationale)
             return uw | {"decision": Decision.SUSPENDED, "rationale": rationale}
-        exceptions = [c for c in rules["overlay_conflicts"] if c.get("exception_granted")]
-        if exceptions and not any(c.get("exception_granted") for c in uw["overlay_conflicts"]):
+        uw = self._keep_required_conditions(uw, rules["conditions"])
+        declared = {
+            c["dimension"].strip().lower()
+            for c in uw["overlay_conflicts"]
+            if c.get("exception_granted")
+        }
+        exceptions = [
+            c
+            for c in rules["overlay_conflicts"]
+            if c.get("exception_granted") and c["dimension"] not in declared
+        ]
+        if exceptions:
             self._record_override(
                 "exception_not_declared",
                 "the underwriting judgment used an overlay exception without saying so; "
@@ -720,6 +761,30 @@ class OriginationFlow(Flow[LoanState]):
             )
             return uw | {"overlay_conflicts": [*uw["overlay_conflicts"], *exceptions]}
         return uw
+
+    def _keep_required_conditions(self, uw: dict[str, Any], required: list[Condition]) -> dict[str, Any]:
+        """An approval may add prior-to-docs conditions. It may not leave out a required one."""
+
+        def stated(rule: Condition) -> bool:
+            # DU conditions all share one citation, so only their text tells them apart.
+            by_citation = not (rule.citation or "").startswith("DU findings")
+            return any(
+                c.description == rule.description or (by_citation and c.citation == rule.citation)
+                for c in uw["conditions"]
+            )
+
+        missing = [c for c in required if c.kind == ConditionType.PTD and not stated(c)]
+        if not missing:
+            return uw
+        self._record_override(
+            "required_condition_missing",
+            "the underwriting judgment left out required prior-to-docs conditions; they were "
+            "added: " + "; ".join(c.description for c in missing),
+        )
+        return uw | {
+            "decision": Decision.APPROVED_WITH_CONDITIONS,
+            "conditions": [*uw["conditions"], *missing],
+        }
 
     def _deny_without_exception(self) -> None:
         """A person refused the exception, so the overlay binds and the record must say so."""
@@ -854,7 +919,7 @@ class OriginationFlow(Flow[LoanState]):
             if self._require_approval(
                 "G4", {"kind": "qc_failure", "findings": st.qc_findings}
             ) == "rejected":
-                self._finish("qc_blocked")
+                self._withhold("G4", "qc_blocked")
                 return "complete"
         self._finish("decided")
         return "complete"
@@ -873,7 +938,7 @@ class OriginationFlow(Flow[LoanState]):
             if self._require_approval(
                 "G4", {"kind": "qc_failure", "findings": st.qc_findings}
             ) == "rejected":
-                self._finish("qc_blocked")
+                self._withhold("G4", "qc_blocked")
                 return "complete"
 
         if self._require_approval(
@@ -885,7 +950,7 @@ class OriginationFlow(Flow[LoanState]):
                 "qc_findings": st.qc_findings,
             },
         ) == "rejected":
-            self._finish("denial_approval_rejected")
+            self._withhold("G1", "denial_approval_rejected")
             return "complete"
 
         st.saga_report = self.saga.compensate_all(
@@ -926,6 +991,17 @@ class OriginationFlow(Flow[LoanState]):
         )
         self._finish("denied")
         return "complete"
+
+    def _withhold(self, gate: str, status: str) -> None:
+        """A person refused at this gate, so the record must not still state the decision."""
+        st = self.state
+        proposed = st.decision.value if st.decision else "none"
+        st.decision_rationale = (
+            f"SUSPENDED. A person refused the proposed decision ({proposed}) at gate {gate}. "
+            f"The proposed rationale was: {st.decision_rationale}"
+        )
+        st.decision = Decision.SUSPENDED
+        self._finish(status)
 
     # -- close out -------------------------------------------------------
 

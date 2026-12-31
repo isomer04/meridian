@@ -80,6 +80,9 @@ class Saga:
         key = make_key(self.loan_id, step_name, epoch)
 
         state, cached = lookup_state(self.db, key)
+        if state == COMPLETE and _is_saved_outage(cached.get("value")):
+            self._forget_saved_outage(step, key)
+            state, cached = lookup_state(self.db, key)
         if state == COMPLETE:
             emit(
                 "saga.execute",
@@ -160,6 +163,38 @@ class Saga:
                 self.completed[i] = record
                 return
         self.completed.append(record)
+
+    def _forget_saved_outage(self, step: SagaStep, key: str) -> None:
+        """Older versions saved a vendor outage as the step's answer.
+
+        Databases written then still hold that text. The call was tried and its outcome is
+        unknown, so it goes back to in doubt, or to not attempted for a read-only step.
+        """
+        with self.db.transaction():
+            self.db.execute("UPDATE idempotency_keys SET response_json = NULL WHERE key = ?", (key,))
+            if step.retry_safe:
+                idem_release(self.db, key)
+
+    def holds(self, step_name: str) -> bool:
+        """Whether the step is done and has not been undone."""
+        return any(r.name == step_name for r in self.completed)
+
+    def amend(self, step_name: str, result: Any) -> None:
+        """Save what was learned about a completed step after it returned.
+
+        A later run rebuilds the step from the saved response. Without this it would cancel
+        an appraisal that was already inspected and report the fee as refunded.
+        """
+        epoch = self.db.attempt_epoch(self.loan_id)
+        key = make_key(self.loan_id, step_name, epoch)
+        with self.db.transaction():
+            idem_record(self.db, key, self.loan_id, step_name, epoch, {"value": result})
+
+    def unwound(self) -> bool:
+        """Whether this attempt has already had a step undone."""
+        epoch = self.db.attempt_epoch(self.loan_id)
+        undone = self._undone_keys()
+        return any(make_key(self.loan_id, name, epoch) in undone for name in self.steps)
 
     def _undone_keys(self) -> set[str]:
         """Keys already compensated. Final: doing the step again needs a new epoch."""
@@ -276,23 +311,30 @@ class Saga:
         # inquiry) and `skipped` are statements that nothing was undone, so those steps
         # stay completed. A replay logged after the compensation does not redo anything.
         undone = self._undone_keys()
-        latest: dict[str, dict[str, Any]] = {}
+        first: dict[str, dict[str, Any]] = {}
         for h in history:
             if h["phase"] != "execute" or h["outcome"] not in ("ok", "replayed"):
                 continue
             if h["key"] in undone:
                 continue
-            # `saga_history` is ordered by id, so the last write per key wins.
-            latest[h["key"] or f"__nokey__{h['step']}__{h['id']}"] = h
+            # The first entry per key, because that is when the step happened. Taking the
+            # time of a later replay moved the step to the end and changed the unwind order.
+            first.setdefault(h["key"] or f"__nokey__{h['step']}__{h['id']}", h)
 
         out: list[StepRecord] = []
-        for h in latest.values():
+        for h in first.values():
             cached = idem_lookup(self.db, h["key"]) if h["key"] else None
             value = cached.get("value") if cached else h["detail"].get("result")
+            if _is_saved_outage(value):
+                continue
             out.append(StepRecord(h["step"], value, h["key"] or "", h["ts"]))
         out.sort(key=lambda r: r.ts)
         self.completed = out
         return out
+
+
+def _is_saved_outage(value: Any) -> bool:
+    return isinstance(value, str) and value.startswith("VENDOR ERROR:")
 
 
 def _summarize(value: Any, limit: int = 600) -> Any:
