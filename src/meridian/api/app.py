@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 
 from meridian.api.models import ErrorResponse
 from meridian.api.routes import approvals, documents, evaluations, intakes, runs, scenarios, system
+from meridian.core.quiet import disable_telemetry
 from meridian.version import VERSION
 
 
@@ -64,6 +65,7 @@ def _local_origins() -> list[str]:
 
 
 def create_app() -> FastAPI:
+    disable_telemetry()
     app = FastAPI(title="Meridian API", version=VERSION)
     app.add_exception_handler(HTTPException, _approval_http_exception_handler)
     app.add_exception_handler(RequestValidationError, _approval_validation_exception_handler)

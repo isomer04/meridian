@@ -29,6 +29,15 @@ _TELEMETRY_VARS = ("CREWAI_DISABLE_TELEMETRY", "OTEL_SDK_DISABLED")
 _SAVED: dict[str, Any] = {}
 
 
+def disable_telemetry() -> None:
+    """Keep the API from calling CrewAI's telemetry service on every loan run.
+
+    The CLI and the evals get this through `quiet_crewai`. The API did not, although its
+    upload page says documents are processed locally. An explicit value still wins.
+    """
+    os.environ.setdefault("CREWAI_DISABLE_TELEMETRY", "true")
+
+
 def quiet_crewai(quiet: bool = True) -> None:
     try:
         from crewai.events.event_listener import EventListener

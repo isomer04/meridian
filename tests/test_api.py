@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from threading import Event as ThreadEvent
 
@@ -80,6 +81,19 @@ def _sse_frames(body: str) -> list[tuple[int | None, dict[str, object]]]:
 
 def _sse_payloads(body: str) -> list[dict[str, object]]:
     return [payload for _, payload in _sse_frames(body)]
+
+
+@pytest.mark.parametrize(("configured", "expected"), [(None, "true"), ("false", "false")])
+def test_the_api_turns_crewai_telemetry_off_unless_told_otherwise(
+    monkeypatch, configured, expected
+):
+    monkeypatch.delenv("CREWAI_DISABLE_TELEMETRY", raising=False)
+    if configured is not None:
+        monkeypatch.setenv("CREWAI_DISABLE_TELEMETRY", configured)
+
+    create_app()
+
+    assert os.environ["CREWAI_DISABLE_TELEMETRY"] == expected
 
 
 def test_system_scenarios_and_error_response_models(client):
